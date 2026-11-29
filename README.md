@@ -33,25 +33,28 @@ ripgrep does.
 
 ## Results
 
-4 vCPUs, Linux 6.18, virtio disk (2 GB/s sequential). Corpus: the Linux
+4 vCPUs, Linux 6.18, virtio disk (2.3 GB/s sequential). Corpus: the Linux
 source tree (97k files, 1.4 GB) and one 1.15 GB text file. Median of 6 to 12
-alternating runs (`scripts/bench.py`). ripgrep 14.1.0.
+alternating runs (`scripts/bench.py`), lio `1c4f46c`, ripgrep 14.1.0.
 
 | Case | ripgrep | lrg | Speedup |
 | --- | --- | --- | --- |
-| Tree, cold cache | 2.5 to 3.1 s | 0.93 to 1.14 s | about 2.7x |
-| Tree, warm cache (7 patterns) | 248 to 791 ms | 253 to 692 ms | 0.98x to 1.14x |
-| One 1.15 GB file, warm | 163 to 1552 ms | 79 to 368 ms | 2.0x to 4.2x |
-| One 1.15 GB file, cold | 0.60 s | 0.31 to 0.40 s | 1.5x to 2.0x |
+| Tree, cold cache | 3.1 to 3.3 s | 1.11 to 1.22 s | about 2.7x |
+| Tree, warm cache (4 patterns) | 246 to 864 ms | 240 to 722 ms | 1.02x to 1.20x |
+| One 1.15 GB file, warm | 121 to 1659 ms | 68 to 358 ms | 1.8x to 4.6x |
+| One 1.15 GB file, cold | 0.50 to 0.52 s | 0.31 to 0.34 s | about 1.6x |
 
-On a warm tree, lrg uses 8% to 19% less CPU time than ripgrep, but its
-wall time is close to ripgrep's: from 2% slower to 14% faster. Results
-change by a few percent between runs and between machine restarts.
+On a warm tree, lrg uses 13% to 26% less CPU time than ripgrep, and its
+wall time is from 2% to 20% shorter. Results change by a few percent
+between runs and between machine restarts.
 
 Where the limits are:
 
-- **Cold tree:** lrg reads at 1.9 GB/s, the same as this disk's sequential
-  speed. It cannot go much faster on this hardware.
+- **Cold tree:** lrg reads at about 2 GB/s (1.6 to 2.3 GB/s over runs),
+  against 0.8 GB/s for ripgrep, and sends the disk about half as many read
+  requests (64k against 137k). This VM's disk reads one large file at 2 to
+  3 GB/s, but that speed changes from day to day, and the host may cache
+  data the VM cannot clear, so it is no firm ceiling.
 - **Warm tree:** most time goes to work both tools must do: the kernel copies
   file data (about 28%), path lookups, and the pattern scan. io_uring removes
   syscall overhead, but that is a small part. A large gain here would need an
@@ -163,8 +166,10 @@ scripts/bench.py 10 rg=rg lrg=target/release/lrg -- -c 'fn \w+'
 ```
 
 Profile with [hotpath](https://hotpath.rs). The feature times the main
-functions and the time spent in `lio.run()`. Without it, the profiling
-macros compile to nothing:
+functions and the time spent in `lio.run()` (`lio_run`). lio does most
+kernel work inside the submit calls, before `lio.run()`, so `lio_run` shows
+waiting, not the I/O itself. Without the feature, the profiling macros
+compile to nothing:
 
 ```sh
 cargo build --release --features hotpath
