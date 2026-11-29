@@ -134,6 +134,50 @@ fn honors_ignore_files_and_hidden_files() {
 }
 
 #[test]
+fn file_type_filters() {
+  let t = Tree::new();
+  t.dir(".git")
+    .file(".gitignore", "ign.rs\n")
+    .file("a.rs", "needle\n")
+    .file("b.py", "needle\n")
+    .file("Makefile", "needle\n")
+    .file("ign.rs", "needle\n")
+    .file(".hidden.rs", "needle\n")
+    .file(".dir/c.rs", "needle\n");
+  // A selected type wins over the hidden-file rule, not over ignore rules
+  // or a hidden directory.
+  assert_eq!(
+    lines(&t.run(&["-l", "-t", "rust", "needle"])),
+    [".hidden.rs", "a.rs"]
+  );
+  assert_eq!(
+    lines(&t.run(&["-l", "-trust", "-t", "py", "needle"])),
+    [".hidden.rs", "a.rs", "b.py"]
+  );
+  assert_eq!(
+    lines(&t.run(&["-l", "-T", "rust", "needle"])),
+    ["Makefile", "b.py"]
+  );
+  // A file named on the command line is searched whatever its type.
+  assert_eq!(lines(&t.run(&["-l", "-t", "rust", "needle", "b.py"])), ["b.py"]);
+  assert_eq!(t.run(&["-t", "nope", "needle"]).status.code(), Some(2));
+  assert!(
+    String::from_utf8_lossy(&t.run(&["--type-list"]).stdout)
+      .lines()
+      .any(|l| l == "rust: *.rs")
+  );
+}
+
+#[test]
+fn nothing_searched_is_an_error() {
+  // As ripgrep: with no path given, a search that opens no file exits 2.
+  let t = Tree::new();
+  t.file("a.rs", "needle\n");
+  assert_eq!(t.run(&["-t", "py", "needle"]).status.code(), Some(2));
+  assert_eq!(t.run(&["-t", "py", "needle", "."]).status.code(), Some(1));
+}
+
+#[test]
 fn gitignore_needs_a_git_repository() {
   let t = Tree::new();
   t.file(".gitignore", "*.log\n").file("b.log", "needle\n");

@@ -10,6 +10,7 @@ use std::{
 };
 
 use crate::sched::THREADS;
+use ignore::types::{Types, TypesBuilder};
 use regex::bytes::{Regex, RegexBuilder};
 
 /// Default number of operations one worker keeps in flight while data comes
@@ -43,6 +44,8 @@ pub(crate) struct Config {
   pub(crate) hidden: bool,
   pub(crate) no_ignore: bool,
   pub(crate) text: bool,
+  /// File type filters (`-t`, `-T`).
+  pub(crate) types: Types,
   pub(crate) threads: usize,
   /// Directory lister threads.
   pub(crate) listers: usize,
@@ -77,6 +80,9 @@ options:
       --no-ignore          do not use .gitignore, .ignore or .rgignore
   -u                       -u: --no-ignore, -uu: also --hidden, -uuu: also -a
   -a, --text               search binary files as text
+  -t, --type TYPE          search only files of TYPE (repeatable)
+  -T, --type-not TYPE      do not search files of TYPE (repeatable)
+      --type-list          show all file types and their globs
   -j, --threads N          number of worker threads (default: CPUs, at
                            most 4 on macOS)
       --depth N            I/O operations each thread keeps in flight
@@ -108,6 +114,9 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
   }
   let mut depth = DEFAULT_DEPTH;
   let mut listers: Option<usize> = None;
+  let mut types = TypesBuilder::new();
+  types.add_defaults();
+  let mut type_list = false;
 
   let mut i = 0;
   let mut only_positional = false;
@@ -152,6 +161,13 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
       b"--hidden" => hidden = true,
       b"--no-ignore" => no_ignore = true,
       b"--text" => text = true,
+      b"--type" => {
+        types.select(&String::from_utf8_lossy(&take(&mut i, "--type")?));
+      }
+      b"--type-not" => {
+        types.negate(&String::from_utf8_lossy(&take(&mut i, "--type-not")?));
+      }
+      b"--type-list" => type_list = true,
       b"--threads" => {
         threads = String::from_utf8_lossy(&take(&mut i, "--threads")?)
           .parse()
@@ -202,16 +218,20 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
               no_ignore = true;
             }
             b'h' => return Err(HELP.to_string()),
-            b'e' | b'j' => {
+            b'e' | b'j' | b't' | b'T' => {
               let flag = short[j];
               let rest = &short[j + 1..];
               let val = if rest.is_empty() {
-                take(&mut i, "-e/-j")?
+                take(&mut i, &format!("-{}", flag as char))?
               } else {
                 rest.to_vec()
               };
               if flag == b'e' {
                 patterns.push(utf8(val)?);
+              } else if flag == b't' {
+                types.select(&String::from_utf8_lossy(&val));
+              } else if flag == b'T' {
+                types.negate(&String::from_utf8_lossy(&val));
               } else {
                 threads = String::from_utf8_lossy(&val)
                   .parse()
@@ -227,6 +247,14 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
     }
     i += 1;
   }
+
+  if type_list {
+    for def in types.definitions() {
+      println!("{}: {}", def.name(), def.globs().join(", "));
+    }
+    std::process::exit(0);
+  }
+  let types = types.build().map_err(|e| e.to_string())?;
 
   if patterns.is_empty() {
     if positional.is_empty() {
@@ -274,6 +302,7 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
     hidden,
     no_ignore,
     text,
+    types,
     // Without threads, `-j` has no effect.
     threads: if THREADS { threads.max(1) } else { 1 },
     depth: depth.max(1),
@@ -296,6 +325,7 @@ impl Config {
       hidden: false,
       no_ignore: false,
       text: false,
+      types: Types::empty(),
       threads: 1,
       listers: 1,
       depth: DEFAULT_DEPTH,

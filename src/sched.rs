@@ -73,6 +73,8 @@ pub(crate) struct Shared {
   pub(crate) pending: AtomicUsize,
   pub(crate) park: Parker,
   pub(crate) matched: AtomicBool,
+  /// Some file was opened for searching.
+  pub(crate) searched: AtomicBool,
   pub(crate) errored: AtomicBool,
 }
 
