@@ -87,6 +87,27 @@ into ranges. It also uses the default allocator, since mimalloc is C code.
 Expect it to be much slower than on Linux, where io_uring and all cores do
 the work. CI builds it and lints it, but does not run it yet.
 
+## macOS
+
+On macOS, lio has no io_uring: it runs each open and read on the worker
+thread itself. Opens made at the same time contend in the kernel, so more
+threads make a search slower. lrg uses at most 4 threads there by default
+(`-j` sets more).
+
+Linux tree, warm cache, Apple M4 Pro (14 cores), `-c PM_RESUME`:
+
+| Threads | ripgrep | lrg |
+| --- | --- | --- |
+| 3 | 0.91 s | 0.82 s |
+| 4 | 1.02 s | 0.94 s |
+| 8 | 2.11 s | 2.09 s |
+| 14 (ripgrep's default) | 3.9 s | 4.0 s |
+
+With the default threads of each tool, lrg is about 2.7 to 4 times faster
+than ripgrep here, with about a seventh of its CPU time. Nearly all of the
+time is in `openat`. The same happens with no Endpoint Security extension
+enabled.
+
 ## Known differences from ripgrep
 
 - A NUL byte deep inside a large file: ripgrep stops at the border of its
