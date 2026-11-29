@@ -50,9 +50,11 @@ between runs and between machine restarts.
 
 Where the limits are:
 
-- **Cold tree:** lrg reads at 1.6 to 1.8 GB/s, about three quarters of this
-  disk's sequential speed. The gap is likely the cost of many small files:
-  about 65k separate read requests, against one stream for a single file.
+- **Cold tree:** lrg reads at about 2 GB/s (1.6 to 2.3 GB/s over runs),
+  against 0.8 GB/s for ripgrep, and sends the disk about half as many read
+  requests (64k against 137k). This VM's disk reads one large file at 2 to
+  3 GB/s, but that speed changes from day to day, and the host may cache
+  data the VM cannot clear, so it is no firm ceiling.
 - **Warm tree:** most time goes to work both tools must do: the kernel copies
   file data (about 28%), path lookups, and the pattern scan. io_uring removes
   syscall overhead, but that is a small part. A large gain here would need an
