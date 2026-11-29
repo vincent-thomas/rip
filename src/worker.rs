@@ -524,11 +524,10 @@ impl WorkerThread<'_> {
       }
       let waited = t0.elapsed();
       std::mem::swap(&mut events, &mut *self.evq.borrow_mut());
-      // Report how long each operation that went to the ring took.
-      let now = Instant::now();
+      // Report each operation that went to the ring and is now done.
       for ev in &events {
-        if let Some(sent) = self.sent.get_mut(ev.id()).and_then(Option::take) {
-          self.shared.disk.done(now - sent);
+        if self.sent.get_mut(ev.id()).and_then(Option::take).is_some() {
+          self.shared.disk.done();
         }
       }
       // When most operations finish at once, data comes from the cache and a

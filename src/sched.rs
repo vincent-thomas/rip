@@ -6,7 +6,7 @@ use std::{
     Condvar, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
   },
-  time::Duration,
+  time::{Duration, Instant},
 };
 
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
@@ -62,48 +62,50 @@ impl Parker {
 /// A limit on how many operations may wait on the disk at once, shared by
 /// all workers, since they share the disk.
 ///
-/// Some disks serve parallel requests well, and more in flight is faster.
-/// Others slow down as requests pile up: each one takes longer, and fewer
-/// finish per second. So the limit follows latency (Netflix's Gradient2):
-/// while recent operations take about as long as the long-run average, it
-/// grows; when they take much longer, requests are queueing on the disk,
-/// and it shrinks. Only operations that went to the kernel's ring count:
+/// Some disks serve parallel requests well, and more in flight gets more
+/// done. Others get slower as requests pile up: each one waits longer, and
+/// fewer finish per second. So the limit climbs towards the depth that
+/// finishes the most operations per second: every window it measures that
+/// rate, and keeps moving the limit the way that raised it. When a move
+/// changes nothing, it lowers the limit, since depth that does not help
+/// only adds waiting. Only operations that went to the kernel's ring count:
 /// one that finished at its submit found its data cached.
 pub(crate) struct DiskLimit {
   /// Operations on the ring now, over all workers.
   waiting: AtomicUsize,
   /// The current limit on `waiting`.
   limit: AtomicUsize,
-  gradient: Mutex<Gradient>,
+  climb: Mutex<Climb>,
 }
 
-struct Gradient {
+struct Climb {
   /// The limit, before rounding.
   estimate: f64,
   max: f64,
-  /// Long-run average latency, in seconds (0 before the first window).
-  long: f64,
-  /// Latencies in the current window.
-  sum: f64,
-  count: u32,
+  /// Whether the last move raised the limit.
+  up: bool,
+  /// Operations per second in the window before this one (0 before the
+  /// first).
+  last_rate: f64,
+  /// The current window: when it began and what finished in it.
+  start: Instant,
+  done: u32,
   // DEBUG
   lo: f64,
   hi: f64,
-  updates: u64,
+  moves: u64,
 }
 
 impl DiskLimit {
   /// The fewest operations the limit allows in flight.
   const MIN: f64 = 2.0;
-  /// Latency samples averaged per update.
-  const WINDOW: u32 = 8;
-  /// How many windows the long-run average spans.
-  const LONG: f64 = 75.0;
-  /// How much longer than the long-run average recent latency may be
-  /// before the limit shrinks.
-  const TOLERANCE: f64 = 1.5;
-  /// How far one update moves the limit towards its new value.
-  const SMOOTHING: f64 = 0.2;
+  /// A window lasts at least this long, and until this many finished.
+  const WINDOW: Duration = Duration::from_millis(25);
+  const WINDOW_OPS: u32 = 16;
+  /// How much one move changes the limit.
+  const STEP: f64 = 1.5;
+  /// A change in rate smaller than this counts as no change.
+  const SAME: f64 = 0.05;
 
   /// A limit that starts at `start` and never exceeds `max`.
   pub(crate) fn new(start: usize, max: usize) -> Self {
@@ -112,15 +114,17 @@ impl DiskLimit {
     Self {
       waiting: AtomicUsize::new(0),
       limit: AtomicUsize::new(estimate as usize),
-      gradient: Mutex::new(Gradient {
+      climb: Mutex::new(Climb {
         estimate,
         max,
-        long: 0.0,
-        sum: 0.0,
-        count: 0,
+        // The first move tries fewer.
+        up: false,
+        last_rate: 0.0,
+        start: Instant::now(),
+        done: 0,
         lo: estimate,
         hi: estimate,
-        updates: 0,
+        moves: 0,
       }),
     }
   }
@@ -135,42 +139,42 @@ impl DiskLimit {
     self.waiting.fetch_add(1, Ordering::Relaxed);
   }
 
-  /// Records that an operation from `sent` finished after `latency`.
-  pub(crate) fn done(&self, latency: Duration) {
+  /// Records that an operation from `sent` finished.
+  pub(crate) fn done(&self) {
     self.waiting.fetch_sub(1, Ordering::Relaxed);
-    let mut g = self.gradient.lock().unwrap_or_else(|e| e.into_inner());
-    g.sum += latency.as_secs_f64();
-    g.count += 1;
-    if g.count < Self::WINDOW {
+    let mut c = self.climb.lock().unwrap_or_else(|e| e.into_inner());
+    c.done += 1;
+    let elapsed = c.start.elapsed();
+    if c.done < Self::WINDOW_OPS || elapsed < Self::WINDOW {
       return;
     }
-    let short = g.sum / f64::from(g.count);
-    (g.sum, g.count) = (0.0, 0);
-    if g.long == 0.0 {
-      g.long = short;
-      return;
+    let rate = f64::from(c.done) / elapsed.as_secs_f64();
+    (c.start, c.done) = (Instant::now(), 0);
+    if c.last_rate > 0.0 {
+      if rate < c.last_rate * (1.0 - Self::SAME) {
+        // That move made it worse: go the other way.
+        c.up = !c.up;
+      } else if rate <= c.last_rate * (1.0 + Self::SAME) {
+        // No gain: less depth means less waiting.
+        c.up = false;
+      }
     }
-    g.long += (short - g.long) / Self::LONG;
-    // When latency fell a lot (the queue drained), let the average follow.
-    if g.long > 2.0 * short {
-      g.long *= 0.95;
-    }
-    let gradient = (Self::TOLERANCE * g.long / short).clamp(0.5, 1.0);
-    let queue = g.estimate.sqrt();
-    let target = g.estimate * gradient + queue;
-    g.estimate = (g.estimate * (1.0 - Self::SMOOTHING)
-      + target * Self::SMOOTHING)
-      .clamp(Self::MIN, g.max);
-    self.limit.store(g.estimate as usize, Ordering::Relaxed);
-    g.lo = g.lo.min(g.estimate);
-    g.hi = g.hi.max(g.estimate);
-    g.updates += 1;
+    c.last_rate = rate;
+    let factor = if c.up { Self::STEP } else { 1.0 / Self::STEP };
+    c.estimate = (c.estimate * factor).clamp(Self::MIN, c.max);
+    self.limit.store(c.estimate.round() as usize, Ordering::Relaxed);
+    c.lo = c.lo.min(c.estimate);
+    c.hi = c.hi.max(c.estimate);
+    c.moves += 1;
   }
 
   // DEBUG
   pub(crate) fn report(&self) {
-    let g = self.gradient.lock().unwrap_or_else(|e| e.into_inner());
-    eprintln!("disk limit: lo {:.1} hi {:.1} final {:.1} updates {} long {:.3} ms", g.lo, g.hi, g.estimate, g.updates, g.long * 1e3);
+    let c = self.climb.lock().unwrap_or_else(|e| e.into_inner());
+    eprintln!(
+      "disk limit: lo {:.1} hi {:.1} final {:.1} moves {} last rate {:.0}/s",
+      c.lo, c.hi, c.estimate, c.moves, c.last_rate
+    );
   }
 }
 
