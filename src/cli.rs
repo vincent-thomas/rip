@@ -10,7 +10,10 @@ use std::{
 };
 
 use crate::sched::THREADS;
-use ignore::types::{Types, TypesBuilder};
+use ignore::{
+  overrides::{Override, OverrideBuilder},
+  types::{Types, TypesBuilder},
+};
 use regex::bytes::{Regex, RegexBuilder};
 
 /// Default number of operations one worker keeps in flight while data comes
@@ -46,6 +49,8 @@ pub(crate) struct Config {
   pub(crate) text: bool,
   /// File type filters (`-t`, `-T`).
   pub(crate) types: Types,
+  /// Globs (`-g`).
+  pub(crate) globs: Override,
   pub(crate) threads: usize,
   /// Directory lister threads.
   pub(crate) listers: usize,
@@ -83,6 +88,8 @@ options:
   -t, --type TYPE          search only files of TYPE (repeatable)
   -T, --type-not TYPE      do not search files of TYPE (repeatable)
       --type-list          show all file types and their globs
+  -g, --glob GLOB          search only paths that match GLOB; a leading !
+                           excludes them instead (repeatable)
   -j, --threads N          number of worker threads (default: CPUs, at
                            most 4 on macOS)
       --depth N            I/O operations each thread keeps in flight
@@ -117,6 +124,7 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
   let mut types = TypesBuilder::new();
   types.add_defaults();
   let mut type_list = false;
+  let mut globs: Vec<String> = Vec::new();
 
   let mut i = 0;
   let mut only_positional = false;
@@ -168,6 +176,9 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
         types.negate(&String::from_utf8_lossy(&take(&mut i, "--type-not")?));
       }
       b"--type-list" => type_list = true,
+      b"--glob" => {
+        globs.push(String::from_utf8_lossy(&take(&mut i, "--glob")?).into())
+      }
       b"--threads" => {
         threads = String::from_utf8_lossy(&take(&mut i, "--threads")?)
           .parse()
@@ -218,7 +229,7 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
               no_ignore = true;
             }
             b'h' => return Err(HELP.to_string()),
-            b'e' | b'j' | b't' | b'T' => {
+            b'e' | b'j' | b't' | b'T' | b'g' => {
               let flag = short[j];
               let rest = &short[j + 1..];
               let val = if rest.is_empty() {
@@ -232,6 +243,8 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
                 types.select(&String::from_utf8_lossy(&val));
               } else if flag == b'T' {
                 types.negate(&String::from_utf8_lossy(&val));
+              } else if flag == b'g' {
+                globs.push(String::from_utf8_lossy(&val).into());
               } else {
                 threads = String::from_utf8_lossy(&val)
                   .parse()
@@ -255,6 +268,13 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
     std::process::exit(0);
   }
   let types = types.build().map_err(|e| e.to_string())?;
+  // As ripgrep: globs are relative to the current directory.
+  let mut ob =
+    OverrideBuilder::new(std::env::current_dir().unwrap_or_default());
+  for g in &globs {
+    ob.add(g).map_err(|e| e.to_string())?;
+  }
+  let globs = ob.build().map_err(|e| e.to_string())?;
 
   if patterns.is_empty() {
     if positional.is_empty() {
@@ -303,6 +323,7 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
     no_ignore,
     text,
     types,
+    globs,
     // Without threads, `-j` has no effect.
     threads: if THREADS { threads.max(1) } else { 1 },
     depth: depth.max(1),
@@ -326,6 +347,7 @@ impl Config {
       no_ignore: false,
       text: false,
       types: Types::empty(),
+      globs: Override::empty(),
       threads: 1,
       listers: 1,
       depth: DEFAULT_DEPTH,

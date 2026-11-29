@@ -169,6 +169,41 @@ fn file_type_filters() {
 }
 
 #[test]
+fn globs() {
+  let t = Tree::new();
+  t.dir(".git")
+    .file(".gitignore", "ign.rs\n")
+    .file("src/a.rs", "needle\n")
+    .file("src/b.py", "needle\n")
+    .file("vendor/c.rs", "needle\n")
+    .file("ign.rs", "needle\n")
+    .file(".hidden.rs", "needle\n");
+  // A matching glob wins over ignore rules and the hidden-file rule.
+  assert_eq!(
+    lines(&t.run(&["-l", "-g", "*.rs", "needle"])),
+    [".hidden.rs", "ign.rs", "src/a.rs", "vendor/c.rs"]
+  );
+  assert_eq!(lines(&t.run(&["-l", "-g", "!*.rs", "needle"])), ["src/b.py"]);
+  // A glob with a slash is relative to the current directory.
+  assert_eq!(lines(&t.run(&["-l", "-g", "src/*.rs", "needle"])), ["src/a.rs"]);
+  assert_eq!(
+    lines(&t.run(&["-l", "-g", "!vendor", "needle"])),
+    ["src/a.rs", "src/b.py"]
+  );
+  // A glob wins over a file type.
+  assert_eq!(
+    lines(&t.run(&["-l", "-g", "*.py", "-t", "rust", "needle"])),
+    ["src/b.py"]
+  );
+  // A file named on the command line is searched.
+  assert_eq!(
+    lines(&t.run(&["-l", "-g", "*.rs", "needle", "src/b.py"])),
+    ["src/b.py"]
+  );
+  assert_eq!(t.run(&["-g", "[", "needle"]).status.code(), Some(2));
+}
+
+#[test]
 fn nothing_searched_is_an_error() {
   // As ripgrep: with no path given, a search that opens no file exits 2.
   let t = Tree::new();
