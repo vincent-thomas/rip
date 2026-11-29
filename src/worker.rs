@@ -82,6 +82,20 @@ pub(crate) enum Ev {
   RangeRead(usize, BufResult<usize, Tail>),
 }
 
+impl Ev {
+  /// The slot the event is for.
+  fn id(&self) -> usize {
+    match self {
+      Ev::DirOpen(id, _)
+      | Ev::DirRead(id, _)
+      | Ev::FileOpen(id, _)
+      | Ev::FileRead(id, _)
+      | Ev::FileStat(id, _)
+      | Ev::RangeRead(id, _) => *id,
+    }
+  }
+}
+
 pub(crate) enum Slot {
   Dir {
     work: DirWork,
@@ -136,6 +150,9 @@ pub(crate) struct WorkerThread<'a> {
   /// Children of the directory being finished.
   pub(crate) children: Vec<Work>,
   pub(crate) out: Vec<u8>,
+  /// When each slot's operation went to the ring, if it did (see
+  /// `DiskLimit`).
+  pub(crate) sent: Vec<Option<Instant>>,
 }
 
 impl WorkerThread<'_> {
@@ -167,6 +184,19 @@ impl WorkerThread<'_> {
     slot
   }
 
+  /// Notes whether the operation just submitted for slot `id` went to the
+  /// ring: its result is not in the queue, which held `before` events.
+  pub(crate) fn submitted(&mut self, id: usize, before: usize) {
+    if self.evq.borrow().len() > before {
+      return;
+    }
+    if self.sent.len() <= id {
+      self.sent.resize(id + 1, None);
+    }
+    self.sent[id] = Some(Instant::now());
+    self.shared.disk.sent();
+  }
+
   #[hotpath::measure]
   pub(crate) fn start(&mut self, work: Work) {
     let q = self.evq.clone();
@@ -179,6 +209,7 @@ impl WorkerThread<'_> {
           names: Vec::new(),
           entries: Vec::new(),
         });
+        let before = self.evq.borrow().len();
         api::openat(
           &parent,
           name,
@@ -187,6 +218,7 @@ impl WorkerThread<'_> {
         )
         .with_lio(&self.lio)
         .when_done(move |r| q.borrow_mut().push(Ev::DirOpen(id, r)));
+        self.submitted(id, before);
       }
       Work::File(f) => {
         let slot = Slot::File {
@@ -198,9 +230,11 @@ impl WorkerThread<'_> {
           explicit: f.explicit,
         };
         let id = self.alloc(slot);
+        let before = self.evq.borrow().len();
         api::openat(&f.parent, f.name, OpenFlags::READ, FileMode::empty())
           .with_lio(&self.lio)
           .when_done(move |r| q.borrow_mut().push(Ev::FileOpen(id, r)));
+        self.submitted(id, before);
       }
       Work::Range(big, idx) => {
         let start = idx as u64 * RANGE;
@@ -235,9 +269,11 @@ impl WorkerThread<'_> {
     offset: u64,
   ) {
     let q = self.evq.clone();
+    let before = self.evq.borrow().len();
     api::read_at(fd, Tail(buf), offset)
       .with_lio(&self.lio)
       .when_done(move |r| q.borrow_mut().push(Ev::FileRead(id, r)));
+    self.submitted(id, before);
   }
 
   pub(crate) fn recycle(&mut self, mut buf: Vec<u8>) {
@@ -450,7 +486,7 @@ impl WorkerThread<'_> {
   pub(crate) fn run(&mut self) {
     let mut events = Vec::new();
     loop {
-      while self.inflight < self.depth {
+      while self.inflight < self.depth && self.shared.disk.room() {
         match self.shared.find_work(&self.local) {
           Some(w @ Work::Range(..)) if self.ranges >= MAX_RANGES => {
             // Enough large buffers in flight: leave it for another thread.
@@ -488,6 +524,13 @@ impl WorkerThread<'_> {
       }
       let waited = t0.elapsed();
       std::mem::swap(&mut events, &mut *self.evq.borrow_mut());
+      // Report how long each operation that went to the ring took.
+      let now = Instant::now();
+      for ev in &events {
+        if let Some(sent) = self.sent.get_mut(ev.id()).and_then(Option::take) {
+          self.shared.disk.done(now - sent);
+        }
+      }
       // When most operations finish at once, data comes from the cache and a
       // small depth keeps work spread across threads. When few finish after
       // a long wait, the thread waits on the disk: more operations in flight

@@ -58,7 +58,7 @@ use crate::{
   lister::Lister,
   output::{HEADING, OUT_FLUSH},
   rules::parent_in_git,
-  sched::{Parker, Shared, THREADS},
+  sched::{DiskLimit, Parker, Shared, THREADS},
   walk::{DirWork, FileWork, Work},
   worker::{DEPTH_GROWTH, WorkerThread},
 };
@@ -131,7 +131,10 @@ fn main() -> ExitCode {
     (0..cfg.threads).map(|_| Worker::new_lifo()).collect();
   let listers = cfg.listers;
   HEADING.store(cfg.heading, Ordering::Relaxed);
+  let threads = cfg.threads;
+  let depth = cfg.depth;
   let shared = Shared {
+    disk: DiskLimit::new(threads * depth, threads * depth * DEPTH_GROWTH),
     cfg,
     injector,
     listings: Injector::new(),
@@ -172,6 +175,7 @@ fn main() -> ExitCode {
       rdbufs: Vec::new(),
       children: Vec::new(),
       out: Vec::with_capacity(2 * OUT_FLUSH),
+      sent: Vec::new(),
     };
     t.run();
     // The process exits next and frees everything. Tearing down the ring
@@ -214,6 +218,9 @@ fn main() -> ExitCode {
     });
   }
 
+  if std::env::var_os("LRG_DEBUG_LIMIT").is_some() {
+    shared.disk.report();
+  }
   // As ripgrep: 2 after any error, else 0 on a match, else 1.
   if shared.errored.load(Ordering::Relaxed) {
     ExitCode::from(2)
