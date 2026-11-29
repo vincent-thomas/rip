@@ -479,11 +479,9 @@ impl WorkerThread<'_> {
       let waiting = self.inflight - ready;
       let t0 = Instant::now();
       // The kernel does the I/O here.
-      let ran = if ready > 0 {
-        hotpath::measure_block!("lio_run", self.lio.try_run())
-      } else {
-        hotpath::measure_block!("lio_run", self.lio.run())
-      };
+      let ran = hotpath::measure_block!("lio_run", {
+        if ready > 0 { self.lio.try_run() } else { self.lio.run() }
+      });
       if let Err(e) = ran {
         eprintln!("lrg: io driver: {e}");
         std::process::exit(2);

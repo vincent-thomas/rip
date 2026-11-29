@@ -10,7 +10,7 @@ rust-version = "1.88"
 
 [dependencies]
 # Pinned to the lio commit lrg was built and measured against.
-lio = { git = "https://github.com/vincent-thomas/lio", rev = "deff8c1d7ed6c0bd52ad725f2e3d8acb44ccfb6c" }
+lio = { git = "https://github.com/vincent-thomas/lio", rev = "5f1608b4aefb9a23d981722493eee4afcd0547ba" }
 regex = "1.12"
 memchr = "2.7"
 crossbeam-deque = "0.8"
