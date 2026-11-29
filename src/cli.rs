@@ -16,6 +16,13 @@ use regex::bytes::{Regex, RegexBuilder};
 /// from the cache.
 pub(crate) const DEFAULT_DEPTH: usize = 16;
 
+/// Default thread limit on macOS. There the backend opens files with plain
+/// `openat` calls on the worker threads, and concurrent opens contend in the
+/// kernel: past a few threads, each open costs more than the added thread
+/// gains. Measured on the Linux tree (M4 Pro, 14 cores, warm cache): 0.8 to
+/// 1.0 s with 3 to 4 threads, 2.1 s with 8, 4.0 s with 14.
+pub(crate) const MACOS_THREADS: usize = 4;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
   Lines,
@@ -70,7 +77,8 @@ options:
       --no-ignore          do not use .gitignore, .ignore or .rgignore
   -u                       -u: --no-ignore, -uu: also --hidden, -uuu: also -a
   -a, --text               search binary files as text
-  -j, --threads N          number of worker threads (default: CPUs)
+  -j, --threads N          number of worker threads (default: CPUs, at
+                           most 4 on macOS)
       --depth N            I/O operations each thread keeps in flight
                            while data is cached (default: 16)
       --listers N          threads that list directories while the disk is
@@ -92,6 +100,9 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
   let mut with_filename: Option<bool> = None;
   let (mut hidden, mut no_ignore, mut text) = (false, false, false);
   let mut threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+  if cfg!(target_os = "macos") {
+    threads = threads.min(MACOS_THREADS);
+  }
   if !THREADS {
     threads = 1;
   }
