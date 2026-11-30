@@ -21,7 +21,7 @@ use regex_syntax::{
 /// A compiled pattern matcher, immutable and shared across all worker threads.
 pub(crate) enum Matcher {
   /// Non-empty exact literal containing no newline.
-  Literal { finder: memchr::memmem::Finder<'static>, len: usize },
+  Literal { finder: Box<memchr::memmem::Finder<'static>>, len: usize },
   /// Non-empty ASCII case-insensitive literal containing no newline and no
   /// characters with non-ASCII Unicode case foldings.
   AsciiIcase(AsciiIcaseFinder),
@@ -62,7 +62,7 @@ impl Matcher {
 
     if let Some(lit) = extract_literal(&hir) {
       let len = lit.len();
-      let finder = memchr::memmem::Finder::new(&lit).into_owned();
+      let finder = Box::new(memchr::memmem::Finder::new(&lit).into_owned());
       return Ok(Self::Literal { finder, len });
     }
     let icase_info = extract_ascii_icase(&hir);
