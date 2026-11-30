@@ -132,6 +132,8 @@ pub(crate) struct WorkerThread<'a> {
   pub(crate) range_pool: Vec<Vec<u8>>,
   /// Ranges in flight.
   pub(crate) ranges: usize,
+  /// The last range read came from the page cache.
+  pub(crate) range_cached: bool,
   pub(crate) rdbufs: Vec<ReadDirBuf>,
   /// Children of the directory being finished.
   pub(crate) children: Vec<Work>,
@@ -460,12 +462,21 @@ impl WorkerThread<'_> {
     self.release(id);
   }
 
+  /// Ranges of big files to keep in flight. From the disk, several keep it
+  /// busy. From the page cache, a read completes during its submit: several
+  /// in flight would all be copied in before the first is searched, more
+  /// data than a core's L2 cache holds, and the search would read it back
+  /// from L3.
+  fn max_ranges(&self) -> usize {
+    if self.range_cached { 1 } else { MAX_RANGES }
+  }
+
   pub(crate) fn run(&mut self) {
     let mut events = Vec::new();
     loop {
       while self.inflight < self.depth {
         match self.shared.find_work(&self.local) {
-          Some(w @ Work::Range(..)) if self.ranges >= MAX_RANGES => {
+          Some(w @ Work::Range(..)) if self.ranges >= self.max_ranges() => {
             // Enough large buffers in flight: leave it for another thread.
             self.local.push(w);
             self.shared.park.wake();

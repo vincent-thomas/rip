@@ -197,6 +197,7 @@ fn main() -> ExitCode {
       pool: Vec::new(),
       range_pool: Vec::new(),
       ranges: 0,
+      range_cached: false,
       rdbufs: Vec::new(),
       children: Vec::new(),
       out: Vec::with_capacity(2 * OUT_FLUSH),

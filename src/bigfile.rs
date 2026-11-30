@@ -108,9 +108,12 @@ impl WorkerThread<'_> {
     offset: u64,
   ) {
     let q = self.evq.clone();
+    let before = self.evq.borrow().len();
     api::read_at(fd, Tail(buf), offset)
       .with_lio(&self.lio)
       .when_done(move |r| q.borrow_mut().push(Ev::RangeRead(id, r)));
+    // lio delivers a read of cached data during the submit.
+    self.range_cached = self.evq.borrow().len() > before;
   }
 
   pub(crate) fn file_stat(
