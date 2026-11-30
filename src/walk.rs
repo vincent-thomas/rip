@@ -83,6 +83,7 @@ pub(crate) fn children(
   d: &DirMeta,
   fd: &Resource,
   dir_entries: DirEntries<'_>,
+  worker_id: usize,
   path_buf: &mut Vec<u8>,
   out: &mut Vec<Work>,
   list_out: &mut Vec<u8>,
@@ -106,7 +107,7 @@ pub(crate) fn children(
   let ign = if cfg.no_ignore {
     d.ign.clone()
   } else {
-    load_ignores(&d.path, &found, in_git, d.ign.clone())
+    load_ignores(&d.path, &found, in_git, d.ign.clone(), cfg.threads)
   };
 
   path_buf.clear();
@@ -155,7 +156,7 @@ pub(crate) fn children(
       // Then ignore rules, then file types. A whitelist rule or a selected
       // type wins over the hidden-file rule.
       let mut whitelisted = if ign.is_some() {
-        match ignore_match(ign.as_ref(), path_buf, is_dir) {
+        match ignore_match(ign.as_ref(), path_buf, n, is_dir, worker_id) {
           Some(true) => return,
           w => w == Some(false),
         }

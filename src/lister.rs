@@ -36,6 +36,7 @@ pub(crate) fn wait_one<T>(
 /// lister and not a worker's ring.
 pub(crate) struct Lister<'a> {
   pub(crate) shared: &'a Shared,
+  pub(crate) id: usize,
   pub(crate) lio: Lio,
   pub(crate) rdbuf: Option<ReadDirBuf>,
   pub(crate) names: Vec<u8>,
@@ -95,6 +96,7 @@ impl Lister<'_> {
         d,
         fd,
         DirEntries::Buf(&buf),
+        self.id,
         &mut self.path_buf,
         &mut self.work,
         &mut self.out,
@@ -132,6 +134,7 @@ impl Lister<'_> {
         d,
         fd,
         DirEntries::Collected { names: &self.names, entries: &self.entries },
+        self.id,
         &mut self.path_buf,
         &mut self.work,
         &mut self.out,

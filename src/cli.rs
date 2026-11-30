@@ -16,8 +16,9 @@ use ignore::{
 };
 
 /// Default number of operations one worker keeps in flight while data comes
-/// from the cache.
-pub(crate) const DEFAULT_DEPTH: usize = 16;
+/// from the cache. Keeping this small keeps active read buffers inside each
+/// core's L2 cache and leaves directories in the work-stealing deques.
+pub(crate) const DEFAULT_DEPTH: usize = 2;
 
 /// Default thread limit on macOS. There the backend opens files with plain
 /// `openat` calls on the worker threads, and concurrent opens contend in the
@@ -110,7 +111,7 @@ options:
   -j, --threads N          number of worker threads (default: CPUs, at
                            most 4 on macOS)
       --depth N            I/O operations each thread keeps in flight
-                           while data is cached (default: 16)
+                           while data is cached (default: 2)
       --listers N          threads that list directories while the disk is
                            slow (default: 4 x threads)
   -h, --help               show this help

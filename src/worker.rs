@@ -30,8 +30,16 @@ use crate::{
 /// files stream through the buffer.
 pub(crate) const READ_CAP: usize = 256 * 1024;
 
+/// Baseline depth once I/O stops completing synchronously from the page cache.
+pub(crate) const COLD_BASE_DEPTH: usize = 16;
+
 /// How far a worker raises its depth while it waits on the disk.
 pub(crate) const DEPTH_GROWTH: usize = 16;
+
+/// Maximum in-flight operations per worker when waiting on storage.
+pub(crate) fn max_depth(base: usize) -> usize {
+  base.max(COLD_BASE_DEPTH) * DEPTH_GROWTH
+}
 
 /// A wait for completions at least this long counts as waiting on the disk.
 pub(crate) const DISK_WAIT: Duration = Duration::from_micros(250);
@@ -294,7 +302,8 @@ impl WorkerThread<'_> {
   pub(crate) fn handle(&mut self, ev: Ev) {
     match ev {
       Ev::DirOpen(id, Ok(fd))
-        if THREADS && self.depth > self.shared.cfg.depth =>
+        if THREADS
+          && self.depth > self.shared.cfg.depth.max(COLD_BASE_DEPTH) =>
       {
         // This thread waits on the disk, so listing may block too: hand the
         // directory to a lister thread and keep the ring running.
@@ -492,6 +501,7 @@ impl WorkerThread<'_> {
       meta,
       fd,
       DirEntries::Buf(buf),
+      self.worker_id,
       &mut self.path_buf,
       &mut self.children,
       &mut self.out,
@@ -517,6 +527,7 @@ impl WorkerThread<'_> {
       meta,
       fd,
       DirEntries::Collected { names, entries },
+      self.worker_id,
       &mut self.path_buf,
       &mut self.children,
       &mut self.out,
@@ -606,10 +617,15 @@ impl WorkerThread<'_> {
         // keep it busy. (A short wait is the kernel finishing a cached open on
         // a helper thread, not the disk.) Only what the run delivered counts.
         let base = self.shared.cfg.depth;
+        let max_d = max_depth(base);
         let delivered = events.len() - ready;
-        if delivered * 2 < waiting && waited >= DISK_WAIT {
-          self.depth = (self.depth * 2).min(base * DEPTH_GROWTH);
-        } else if delivered >= waiting {
+        if waited >= DISK_WAIT
+          && (self.depth < COLD_BASE_DEPTH || delivered * 2 < waiting)
+        {
+          self.depth = (self.depth * 2).max(COLD_BASE_DEPTH).min(max_d);
+        } else if delivered < waiting && self.depth < COLD_BASE_DEPTH {
+          self.depth = (self.depth * 2).min(COLD_BASE_DEPTH);
+        } else if delivered >= waiting && waited < DISK_WAIT {
           self.depth = (self.depth / 2).max(base);
         }
       } else {
