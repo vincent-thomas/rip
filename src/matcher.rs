@@ -34,6 +34,9 @@ pub(crate) enum Matcher {
     has_s: bool,
     has_k: bool,
   },
+  /// Non-empty exact or ASCII case-insensitive literal with line (`^`/`$`)
+  /// and/or word (`\b`) boundary anchors.
+  AnchoredLiteral(Box<AnchoredLiteralMatcher>),
   /// Non-empty exact literal followed by simple deterministic character-class
   /// steps (e.g. `struct\s\w+`, `fn \w+`). Searches with `memmem` and checks
   /// ASCII classes inline, falling back to `re` on non-ASCII bytes.
@@ -49,6 +52,7 @@ pub(crate) enum Matcher {
 pub(crate) enum BufMatcher<'a> {
   Literal { finder: &'a memchr::memmem::Finder<'static>, len: usize },
   AsciiIcase(&'a AsciiIcaseFinder),
+  AnchoredLiteral(&'a AnchoredLiteralMatcher),
   LiteralPrefix(&'a LiteralPrefixMatcher),
   Regex { re: &'a Regex, can_match_empty: bool, use_ascii: bool },
 }
@@ -103,6 +107,9 @@ impl Matcher {
         has_k,
       });
     }
+    if let Some(anchored) = extract_anchored_literal(&hir, &re) {
+      return Ok(Self::AnchoredLiteral(Box::new(anchored)));
+    }
     if let Some((prefix, steps)) = extract_literal_prefix(&hir) {
       let prefix_len = prefix.len();
       let finder = memchr::memmem::Finder::new(&prefix).into_owned();
@@ -132,6 +139,9 @@ impl Matcher {
       Self::AsciiIcaseUnicode { re, .. } => {
         MatcherState { cache: Some(re.create_cache()), ascii_cache: None }
       }
+      Self::AnchoredLiteral(al) => {
+        MatcherState { cache: Some(al.re.create_cache()), ascii_cache: None }
+      }
       Self::LiteralPrefix(lp) => {
         MatcherState { cache: Some(lp.re.create_cache()), ascii_cache: None }
       }
@@ -159,6 +169,20 @@ impl Matcher {
           BufMatcher::AsciiIcase(icase)
         } else {
           BufMatcher::Regex { re, can_match_empty: false, use_ascii: false }
+        }
+      }
+      Self::AnchoredLiteral(al) => {
+        let needs_unicode = (al.has_s
+          && memchr::memmem::find(buf, b"\xc5\xbf").is_some())
+          || (al.has_k && memchr::memmem::find(buf, b"\xe2\x84\xaa").is_some());
+        if !needs_unicode {
+          BufMatcher::AnchoredLiteral(al)
+        } else {
+          BufMatcher::Regex {
+            re: &al.re,
+            can_match_empty: false,
+            use_ascii: false,
+          }
         }
       }
       Self::LiteralPrefix(lp) => BufMatcher::LiteralPrefix(lp),
@@ -199,9 +223,10 @@ impl BufMatcher<'_> {
   #[inline]
   pub(crate) fn can_match_empty(&self) -> bool {
     match self {
-      Self::Literal { .. } | Self::AsciiIcase(_) | Self::LiteralPrefix(_) => {
-        false
-      }
+      Self::Literal { .. }
+      | Self::AsciiIcase(_)
+      | Self::AnchoredLiteral(_)
+      | Self::LiteralPrefix(_) => false,
       Self::Regex { can_match_empty, .. } => *can_match_empty,
     }
   }
@@ -213,6 +238,7 @@ impl BufMatcher<'_> {
     match self {
       Self::Literal { finder, .. } => finder.find(buf).is_some(),
       Self::AsciiIcase(f) => f.find(buf).is_some(),
+      Self::AnchoredLiteral(al) => al.find_at(st, buf, 0).is_some(),
       Self::LiteralPrefix(lp) => lp.find_at(st, buf, 0).is_some(),
       Self::Regex { re, use_ascii, .. } => {
         let cache = select_cache(st, *use_ascii);
@@ -237,6 +263,7 @@ impl BufMatcher<'_> {
       Self::AsciiIcase(f) => {
         f.find(&buf[pos..]).map(|i| (pos + i, pos + i + f.len()))
       }
+      Self::AnchoredLiteral(al) => al.find_at(st, buf, pos),
       Self::LiteralPrefix(lp) => lp.find_at(st, buf, pos),
       Self::Regex { re, use_ascii, .. } => {
         let cache = select_cache(st, *use_ascii);
@@ -260,6 +287,7 @@ impl BufMatcher<'_> {
         finder.find(&buf[pos..]).map(|i| pos + i + *len)
       }
       Self::AsciiIcase(f) => f.find(&buf[pos..]).map(|i| pos + i + f.len()),
+      Self::AnchoredLiteral(al) => al.find_at(st, buf, pos).map(|(_, end)| end),
       Self::LiteralPrefix(lp) => lp.find_at(st, buf, pos).map(|(_, end)| end),
       Self::Regex { re, use_ascii, .. } => {
         let cache = select_cache(st, *use_ascii);
@@ -292,6 +320,14 @@ impl BufMatcher<'_> {
           let end = start + n;
           f(start, end);
           at = end;
+        }
+      }
+      Self::AnchoredLiteral(al) => {
+        let mut at = 0;
+        while at < line.len() {
+          let Some((s, e)) = al.find_at(st, line, at) else { break };
+          f(s, e);
+          at = e;
         }
       }
       Self::LiteralPrefix(lp) => {
@@ -360,6 +396,118 @@ enum Verify {
   Match(usize),
   NoMatch,
   Fallback,
+}
+
+// Allocated once at startup inside `Box<AnchoredLiteralMatcher>`; keeping the
+// `Finder` inline avoids an extra indirection in the search loop.
+#[allow(clippy::large_enum_variant)]
+enum AnchoredInner {
+  Exact { finder: memchr::memmem::Finder<'static>, len: usize },
+  Icase(AsciiIcaseFinder),
+}
+
+/// Fast matcher for exact or ASCII case-insensitive literals with line
+/// (`^`/`$`) and/or word (`\b`) anchors (`-w foo`, `-w -i error`, `^static `,
+/// `foo$`, `^foo$`).
+pub(crate) struct AnchoredLiteralMatcher {
+  inner: AnchoredInner,
+  line_start: bool,
+  line_end: bool,
+  word_start: bool,
+  word_end: bool,
+  starts_word: bool,
+  ends_word: bool,
+  has_s: bool,
+  has_k: bool,
+  re: Regex,
+}
+
+#[inline]
+fn is_ascii_word(b: u8) -> bool {
+  b.is_ascii_alphanumeric() || b == b'_'
+}
+
+impl AnchoredLiteralMatcher {
+  #[inline]
+  fn len(&self) -> usize {
+    match &self.inner {
+      AnchoredInner::Exact { len, .. } => *len,
+      AnchoredInner::Icase(f) => f.len(),
+    }
+  }
+
+  #[inline]
+  fn find_inner(&self, haystack: &[u8]) -> Option<usize> {
+    match &self.inner {
+      AnchoredInner::Exact { finder, .. } => finder.find(haystack),
+      AnchoredInner::Icase(f) => f.find(haystack),
+    }
+  }
+
+  #[inline]
+  fn check_bounds(&self, buf: &[u8], cand: usize, end: usize) -> Verify {
+    if self.line_start && cand > 0 && buf[cand - 1] != b'\n' {
+      return Verify::NoMatch;
+    }
+    if self.line_end && end < buf.len() && buf[end] != b'\n' {
+      return Verify::NoMatch;
+    }
+    if self.word_start {
+      if cand > 0 {
+        let b = buf[cand - 1];
+        if b >= 0x80 {
+          return Verify::Fallback;
+        }
+        if is_ascii_word(b) == self.starts_word {
+          return Verify::NoMatch;
+        }
+      } else if !self.starts_word {
+        return Verify::NoMatch;
+      }
+    }
+    if self.word_end {
+      if end < buf.len() {
+        let b = buf[end];
+        if b >= 0x80 {
+          return Verify::Fallback;
+        }
+        if is_ascii_word(b) == self.ends_word {
+          return Verify::NoMatch;
+        }
+      } else if !self.ends_word {
+        return Verify::NoMatch;
+      }
+    }
+    Verify::Match(end)
+  }
+
+  #[inline]
+  fn find_at(
+    &self,
+    st: &mut MatcherState,
+    buf: &[u8],
+    mut pos: usize,
+  ) -> Option<(usize, usize)> {
+    let n = self.len();
+    while pos + n <= buf.len() {
+      let rel = self.find_inner(&buf[pos..])?;
+      let cand = pos + rel;
+      let end = cand + n;
+      match self.check_bounds(buf, cand, end) {
+        Verify::Match(e) => return Some((cand, e)),
+        Verify::NoMatch => pos = cand + 1,
+        Verify::Fallback => {
+          let cache = st.cache.as_mut().expect("regex matcher state");
+          let input = Input::new(buf).span(cand..buf.len());
+          return self
+            .re
+            .search_with(cache, &input)
+            .map(|m| (m.start(), m.end()));
+        }
+      }
+    }
+    None
+  }
 }
 
 /// Fast matcher for `<literal> + <simple deterministic class steps>`.
@@ -482,6 +630,90 @@ fn extract_literal(hir: &Hir) -> Option<Vec<u8>> {
     }
     _ => None,
   }
+}
+
+/// Extracts an anchored exact or ASCII case-insensitive literal (`^foo`,
+/// `foo$`, `-w foo`, `-w -i error`, `^foo$`).
+fn extract_anchored_literal(
+  hir: &Hir,
+  re: &Regex,
+) -> Option<AnchoredLiteralMatcher> {
+  let HirKind::Concat(subs) = hir.kind() else { return None };
+  if subs.len() < 2 {
+    return None;
+  }
+  let mut lo = 0;
+  let mut hi = subs.len();
+  let (mut line_start, mut line_end) = (false, false);
+  let (mut word_start, mut word_end) = (false, false);
+
+  while lo < hi {
+    match subs[lo].kind() {
+      HirKind::Look(Look::StartLF) => line_start = true,
+      HirKind::Look(Look::WordUnicode | Look::WordAscii) => word_start = true,
+      _ => break,
+    }
+    lo += 1;
+  }
+  while hi > lo {
+    match subs[hi - 1].kind() {
+      HirKind::Look(Look::EndLF) => line_end = true,
+      HirKind::Look(Look::WordUnicode | Look::WordAscii) => word_end = true,
+      _ => break,
+    }
+    hi -= 1;
+  }
+  if lo >= hi || !(line_start || line_end || word_start || word_end) {
+    return None;
+  }
+
+  let mid = if hi - lo == 1 {
+    let mut h = &subs[lo];
+    while let HirKind::Capture(c) = h.kind() {
+      h = &c.sub;
+    }
+    h.clone()
+  } else {
+    Hir::concat(subs[lo..hi].to_vec())
+  };
+
+  let (inner, first_b, last_b, has_s, has_k) = if let Some(lit) =
+    extract_literal(&mid)
+  {
+    let first_b = lit[0];
+    let last_b = lit[lit.len() - 1];
+    let len = lit.len();
+    let finder = memchr::memmem::Finder::new(&lit).into_owned();
+    (AnchoredInner::Exact { finder, len }, first_b, last_b, false, false)
+  } else if let Some((lower, mask, has_s, has_k)) = extract_ascii_icase(&mid) {
+    let first_b = lower[0];
+    let last_b = lower[lower.len() - 1];
+    (
+      AnchoredInner::Icase(AsciiIcaseFinder::new(lower, mask)),
+      first_b,
+      last_b,
+      has_s,
+      has_k,
+    )
+  } else {
+    return None;
+  };
+
+  if (word_start && first_b >= 0x80) || (word_end && last_b >= 0x80) {
+    return None;
+  }
+  Some(AnchoredLiteralMatcher {
+    inner,
+    line_start,
+    line_end,
+    word_start,
+    word_end,
+    starts_word: is_ascii_word(first_b),
+    ends_word: is_ascii_word(last_b),
+    has_s,
+    has_k,
+    re: re.clone(),
+  })
 }
 
 /// Extracts `(lower, mask, has_s, has_k)` if `hir` is a non-empty sequence of
@@ -1303,5 +1535,31 @@ mod tests {
     let mut hits2 = Vec::new();
     m2.find_all_in_line(&mut st2, b"aaa foo", |s, e| hits2.push((s, e)));
     assert_eq!(hits2, [(1, 7)]);
+  }
+
+  #[test]
+  fn anchored_literal_matcher_handles_word_and_line_anchors() {
+    let w = Matcher::new(r"\b(?:foo)\b", false).unwrap();
+    assert!(matches!(w, Matcher::AnchoredLiteral(_)));
+    let mut st = w.create_state();
+    let mut hits = Vec::new();
+    let hay = "foobar foo bar_foo foo\u{00e9} foo".as_bytes();
+    w.find_all_in_line(&mut st, hay, |s, e| hits.push((s, e)));
+    assert_eq!(hits, [(7, 10), (25, 28)]);
+
+    let wi = Matcher::new(r"\b(?:error)\b", true).unwrap();
+    assert!(matches!(wi, Matcher::AnchoredLiteral(_)));
+    let mut st = wi.create_state();
+    let mut hits = Vec::new();
+    wi.find_all_in_line(&mut st, b"errors ERROR Error_1 error", |s, e| {
+      hits.push((s, e))
+    });
+    assert_eq!(hits, [(7, 12), (21, 26)]);
+
+    let anc = Matcher::new("^static ", false).unwrap();
+    assert!(matches!(anc, Matcher::AnchoredLiteral(_)));
+    let mut st = anc.create_state();
+    let buf = b"int static x;\nstatic int y;\n";
+    assert_eq!(anc.for_buf(buf).find_at(&mut st, buf, 0), Some((14, 21)));
   }
 }

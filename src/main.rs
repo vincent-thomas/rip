@@ -60,7 +60,7 @@ use crate::{
   output::{HEADING, OUT_FLUSH},
   rules::parent_in_git,
   sched::{CachePadded, Parker, Shared, THREADS},
-  walk::{DirMeta, DirWork, FileWork, Work},
+  walk::{DirHandle, DirMeta, DirWork, FileWork, Work},
   worker::{WorkerThread, max_depth},
 };
 
@@ -138,12 +138,11 @@ fn main() -> ExitCode {
         pending += 1;
       }
       Ok(_) => {
-        injector.push(Work::File(FileWork {
-          parent: Resource::cwd(),
-          name,
-          path: display,
-          explicit: true,
-        }));
+        let dir = std::sync::Arc::new(DirHandle {
+          fd: Resource::cwd(),
+          prefix: Box::new([]),
+        });
+        injector.push(Work::File(FileWork { dir, name, explicit: true }));
         pending += 1;
       }
       Err(e) => {

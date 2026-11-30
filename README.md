@@ -18,19 +18,32 @@ ripgrep does.
   and keeps many directory opens, file opens and file reads in flight. One
   kernel entry submits and reaps work for many files.
 - **Adaptive depth.** While data comes from the page cache, a worker keeps
-  about 16 operations in flight, so work stays spread across threads. When
-  waits get long (the disk), it raises that to 256 to keep the disk queue
-  full. ripgrep keeps 3 to 5 reads in flight on a cold cache.
+  2 operations in flight (`--depth 2`), so work stays spread across threads
+  without queuing cached reads ahead of L2 cache. When waits get long (the
+  disk), it ramps from 16 up to 256 to keep the disk queue full. ripgrep
+  keeps 3 to 5 reads in flight on a cold cache.
 - **Lister threads for cold directories.** `getdents64` has no io_uring
   operation and blocks on a cold directory. A worker that waits on the disk
   hands opened directories to lister threads. They start only when needed.
+- **Fast ignore & zero-copy walk.** Simple `.gitignore` / `.ignore` rules run
+  through a lock-free matcher (extension, exact basename/relative path,
+  prefix/suffix, and non-allocating globs) instead of per-entry regex globsets,
+  falling back to `ignore::gitignore` for complex rules. Single-buffer
+  directories are scanned directly from `ReadDirBuf`, and files share a
+  per-directory prefix handle instead of allocating a full path per file.
+- **SIMD pattern matching.** Exact literals use `memmem`, ASCII
+  case-insensitive literals use a two-rare-byte AVX2/SSE2/NEON searcher,
+  word/line-anchored literals (`-w`, `^`, `$`) and literal-prefix patterns
+  (`struct\s\w+`) verify inline around `memmem`, and general regexes use
+  per-thread `regex-automata` caches with HIR newline stripping and
+  ASCII-only fast paths.
 - **Large files in parallel.** A file of 8 MiB or more is split into 1 MiB
-  ranges that all workers search. Output is written in file order. Each
-  range read starts at a 64-byte boundary: on AMD CPUs, the kernel copies
-  from the page cache several times slower when the file offset and the
-  buffer are at different offsets within a cache line. While the data comes
-  from the page cache, a worker keeps one range in flight, so the range is
-  still in its L2 cache when it is searched.
+  ranges that all workers search and format in parallel, flushing completed
+  prefix ranges in file order. Each range read starts at a 64-byte boundary:
+  on AMD CPUs, the kernel copies from the page cache several times slower
+  when the file offset and the buffer are at different offsets within a cache
+  line. While the data comes from the page cache, a worker keeps one range in
+  flight, so the range is still in its L2 cache when it is searched.
 - **Streaming reads.** Other files go through one reused 256 KiB buffer per
   operation. A file larger than the buffer streams through it.
 - **mimalloc.** Work items are allocated on one thread and freed on another.
@@ -38,32 +51,39 @@ ripgrep does.
 
 ## Results
 
-4 vCPUs, Linux 6.18, virtio disk (2.3 GB/s sequential). Corpus: the Linux
-source tree (97k files, 1.4 GB) and one 1.15 GB text file. Median of 6 to 12
-alternating runs (`scripts/bench.py`), lio `1c4f46c`, ripgrep 14.1.0.
+4 vCPUs on a [Vers](https://vers.sh) VM with an AMD EPYC 7443, Linux 6.12.
+Corpus: the Linux 6.12 source tree (86,615 files) and one 1.3 GB text file
+(all `*.c`/`*.h` files concatenated). Median of 7 interleaved warm runs,
+lio `1c4f46c`, ripgrep 14.1.0.
 
-| Case | ripgrep | rip | Speedup |
-| --- | --- | --- | --- |
-| Tree, warm cache (4 patterns) | 246 to 864 ms | 240 to 722 ms | 1.02x to 1.20x |
-| Tree, warm cache, `--files` | 145 ms | 95 ms | 1.53x |
-| One 1.15 GB file, warm (4 patterns) | 174 to 739 ms | 71 to 431 ms | 1.7x to 5.8x |
-
-On a warm tree, rip uses 13% to 26% less CPU time than ripgrep, and its
-wall time is from 2% to 20% shorter. With `--files`, it uses less than half
-the CPU time. Results change by a few percent between runs and between
-machine restarts.
-
-The big-file patterns are `-c PM_RESUME`, `-c the`, `-c -i error` and
-`-n 'struct\s\w+'` (15 alternating runs each). The same file and patterns,
-warm, on a [Vers](https://vers.sh) VM with an AMD EPYC 7443 (4 vCPUs on 2
-cores, 10 runs each):
+### Warm tree (Linux 6.12, 86,615 files)
 
 | Pattern | ripgrep | rip | Speedup |
 | --- | --- | --- | --- |
-| `-c PM_RESUME` | 132 ms | 45 ms | 2.9x |
-| `-c the` | 223 ms | 55 ms | 4.0x |
-| `-c -i error` | 223 ms | 69 ms | 3.2x |
-| `-n 'struct\s\w+'` | 680 ms | 370 ms | 1.8x |
+| `--files` | 144 ms | 26 ms | 5.5x |
+| `-c PM_RESUME` | 265 ms | 169 ms | 1.57x |
+| `-c the` | 362 ms | 201 ms | 1.80x |
+| `-c -i error` | 335 ms | 201 ms | 1.67x |
+| `-c -i struct` | 449 ms | 209 ms | 2.15x |
+| `-n 'struct\s\w+'` | 499 ms | 263 ms | 1.90x |
+| `-w -c struct` | 416 ms | 224 ms | 1.86x |
+| `-w -i -c error` | 335 ms | 202 ms | 1.66x |
+| `-c '^static '` | 338 ms | 198 ms | 1.70x |
+| `-c 'return 0;$'` | 312 ms | 180 ms | 1.73x |
+
+### Warm big file (1.3 GB)
+
+| Pattern | ripgrep | rip | Speedup |
+| --- | --- | --- | --- |
+| `-c PM_RESUME` | 132 ms | 47 ms | 2.81x |
+| `-c the` | 235 ms | 53 ms | 4.42x |
+| `-c -i error` | 242 ms | 51 ms | 4.78x |
+| `-c -i struct` | 622 ms | 73 ms | 8.51x |
+| `-c 'struct\s\w+'` | 519 ms | 76 ms | 6.84x |
+| `-n 'struct\s\w+'` | 824 ms | 188 ms | 4.38x |
+| `-w -c struct` | 500 ms | 67 ms | 7.52x |
+| `-w -i -c error` | 271 ms | 50 ms | 5.46x |
+| `-c '^static '` | 267 ms | 54 ms | 4.96x |
 
 ### Cold cache
 
@@ -185,6 +205,7 @@ enabled.
 | `src/worker.rs` | Worker threads: one lio ring each, the main I/O loop. |
 | `src/lister.rs` | Threads that list cold directories. |
 | `src/bigfile.rs` | Big files: split into ranges, output put back in order. |
+| `src/matcher.rs` | Pattern matchers (SIMD literals, anchored/prefix, regex) and newline counting. |
 | `src/search.rs` | Searching a buffer of lines, and binary files. |
 | `src/output.rs` | Output format (paths, line numbers, colors) and stdout. |
 

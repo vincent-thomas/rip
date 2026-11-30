@@ -19,11 +19,14 @@ use crate::{
     BigFile, MAX_RANGES, RANGE, RANGE_SLACK, READ_ALIGN, RangeResult,
     range_base,
   },
+  cli::Mode,
   matcher::MatcherState,
   output::{OUT_FLUSH, PATH_COLOR, colored, finish, flush},
   sched::{Shared, THREADS},
   search::{SearchState, search_lines},
-  walk::{DirEntries, DirMeta, Work, children},
+  walk::{
+    DirEntries, DirHandle, DirMeta, SmallName, Work, children, format_file_path,
+  },
 };
 
 /// Size of each read buffer. Most source files fit in one read; larger
@@ -104,7 +107,8 @@ pub(crate) enum Slot {
     entries: Vec<(usize, usize, Option<FileType>)>,
   },
   File {
-    path: Vec<u8>,
+    dir: Arc<DirHandle>,
+    name: SmallName,
     fd: Option<Resource>,
     st: SearchState,
     /// File offset of the next read.
@@ -117,10 +121,10 @@ pub(crate) enum Slot {
 }
 
 impl Slot {
-  pub(crate) fn path(&self) -> &[u8] {
+  pub(crate) fn format_path<'a>(&'a self, buf: &'a mut Vec<u8>) -> &'a [u8] {
     match self {
       Slot::Dir { meta, .. } => &meta.path,
-      Slot::File { path, .. } => path,
+      Slot::File { dir, name, .. } => format_file_path(dir, name, buf),
       Slot::Range(big, _) => &big.path,
     }
   }
@@ -223,7 +227,11 @@ impl WorkerThread<'_> {
         .when_done(move |r| q.borrow_mut().push(Ev::DirOpen(id, r)));
       }
       Work::File(f) if self.shared.cfg.list_files => {
-        colored(&self.shared.cfg, PATH_COLOR, &f.path, &mut self.out);
+        let path = &mut self.path_buf;
+        path.clear();
+        path.extend_from_slice(&f.dir.prefix);
+        path.extend_from_slice(f.name.as_bytes());
+        colored(&self.shared.cfg, PATH_COLOR, path, &mut self.out);
         self.out.push(b'\n');
         self.mark_matched();
         self.shared.finish_item();
@@ -233,8 +241,10 @@ impl WorkerThread<'_> {
       }
       Work::File(f) => {
         self.mark_searched();
+        let name = SmallName::from_bytes(f.name.as_bytes());
         let slot = Slot::File {
-          path: f.path,
+          dir: f.dir,
+          name,
           fd: None,
           st: SearchState::default(),
           off: 0,
@@ -242,7 +252,10 @@ impl WorkerThread<'_> {
           explicit: f.explicit,
         };
         let id = self.alloc(slot);
-        api::openat(&f.parent, f.name, OpenFlags::READ, FileMode::empty())
+        let Some(Slot::File { dir, .. }) = &self.slots[id] else {
+          unreachable!("file slot just allocated");
+        };
+        api::openat(&dir.fd, f.name, OpenFlags::READ, FileMode::empty())
           .with_lio(&self.lio)
           .when_done(move |r| q.borrow_mut().push(Ev::FileOpen(id, r)));
       }
@@ -378,12 +391,14 @@ impl WorkerThread<'_> {
       | Ev::DirRead(id, Err(e))
       | Ev::FileOpen(id, Err(e)) => {
         let slot = self.release(id);
-        self.shared.error(slot.path(), &e);
+        let path = slot.format_path(&mut self.path_buf);
+        self.shared.error(path, &e);
       }
       Ev::FileRead(id, (Err(e), Tail(buf))) => {
         self.recycle(buf);
         let slot = self.release(id);
-        self.shared.error(slot.path(), &e);
+        let path = slot.format_path(&mut self.path_buf);
+        self.shared.error(path, &e);
       }
     }
   }
@@ -421,7 +436,7 @@ impl WorkerThread<'_> {
   #[hotpath::measure]
   pub(crate) fn file_more(&mut self, id: usize, mut data: Vec<u8>) {
     let cfg = &self.shared.cfg;
-    let Some(Slot::File { path, fd: Some(fd), st, off, explicit, .. }) =
+    let Some(Slot::File { dir, name, fd: Some(fd), st, off, explicit, .. }) =
       &mut self.slots[id]
     else {
       unreachable!("file read for an unopened file slot");
@@ -431,6 +446,11 @@ impl WorkerThread<'_> {
       None => data.reserve(data.capacity()),
       Some(nl) => {
         let block_off = *off - data.len() as u64;
+        let path: &[u8] = if cfg.mode == Mode::Lines {
+          format_file_path(dir, name, &mut self.path_buf)
+        } else {
+          b""
+        };
         if !search_lines(
           cfg,
           &mut self.ms,
@@ -458,20 +478,28 @@ impl WorkerThread<'_> {
   #[hotpath::measure]
   pub(crate) fn file_done(&mut self, id: usize, data: Vec<u8>, stopped: bool) {
     let cfg = &self.shared.cfg;
-    let Slot::File { path, fd, mut st, off, explicit, .. } = self.release(id)
+    let Slot::File { dir, name, fd, mut st, off, explicit, .. } =
+      self.release(id)
     else {
       unreachable!("file read for a non-file slot");
     };
     // Closes the file.
     drop(fd);
+    let mut formatted = false;
     if !stopped {
       // The buffer holds the whole file if no earlier block was searched.
       let whole = off == data.len() as u64;
       let data_off = off - data.len() as u64;
+      let path: &[u8] = if cfg.mode == Mode::Lines {
+        formatted = true;
+        format_file_path(&dir, &name, &mut self.path_buf)
+      } else {
+        b""
+      };
       search_lines(
         cfg,
         &mut self.ms,
-        &path,
+        path,
         &data,
         data_off,
         whole,
@@ -480,8 +508,16 @@ impl WorkerThread<'_> {
         &mut self.out,
       );
     }
-    if finish(cfg, &path, explicit, &st, &mut self.out) {
-      self.mark_matched();
+    let hits = if explicit { st.count + st.binary_hits } else { st.count };
+    if hits > 0 {
+      let path = if formatted {
+        self.path_buf.as_slice()
+      } else {
+        format_file_path(&dir, &name, &mut self.path_buf)
+      };
+      if finish(cfg, path, explicit, &st, &mut self.out) {
+        self.mark_matched();
+      }
     }
     self.recycle(data);
     if self.out.len() >= OUT_FLUSH {
