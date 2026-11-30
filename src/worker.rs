@@ -16,7 +16,10 @@ use lio::{
 use regex::bytes::Regex;
 
 use crate::{
-  bigfile::{BigFile, MAX_RANGES, RANGE, RANGE_SLACK, RangeResult, range_base},
+  bigfile::{
+    BigFile, MAX_RANGES, RANGE, RANGE_SLACK, READ_ALIGN, RangeResult,
+    range_base,
+  },
   output::{OUT_FLUSH, PATH_COLOR, colored, finish, flush},
   sched::{Shared, THREADS},
   search::{SearchState, search_lines},
@@ -100,6 +103,9 @@ pub(crate) enum Slot {
     /// The first block, held while the file's size is checked.
     held: Vec<u8>,
     explicit: bool,
+    /// Bytes at the start of the buffer that are not file data (see
+    /// `file_more`).
+    skip: usize,
   },
   Range(Arc<BigFile>, usize),
 }
@@ -208,6 +214,7 @@ impl WorkerThread<'_> {
           off: 0,
           held: Vec::new(),
           explicit: f.explicit,
+          skip: 0,
         };
         let id = self.alloc(slot);
         api::openat(&f.parent, f.name, OpenFlags::READ, FileMode::empty())
@@ -373,21 +380,22 @@ impl WorkerThread<'_> {
   #[hotpath::measure]
   pub(crate) fn file_more(&mut self, id: usize, mut data: Vec<u8>) {
     let cfg = &self.shared.cfg;
-    let Some(Slot::File { path, fd: Some(fd), st, off, explicit, .. }) =
-      &mut self.slots[id]
+    let Some(Slot::File {
+      path, fd: Some(fd), st, off, explicit, skip, ..
+    }) = &mut self.slots[id]
     else {
       unreachable!("file read for an unopened file slot");
     };
-    match memchr::memrchr(b'\n', &data) {
+    match memchr::memrchr(b'\n', &data[*skip..]).map(|i| *skip + i) {
       // One line is longer than the buffer: grow it.
       None => data.reserve(data.capacity()),
       Some(nl) => {
-        let block_off = *off - data.len() as u64;
+        let block_off = *off - (data.len() - *skip) as u64;
         if !search_lines(
           cfg,
           &self.re,
           path,
-          &data[..=nl],
+          &data[*skip..=nl],
           block_off,
           false,
           *explicit,
@@ -397,8 +405,21 @@ impl WorkerThread<'_> {
           self.file_done(id, data, true);
           return;
         }
-        data.copy_within(nl + 1.., 0);
-        data.truncate(data.len() - nl - 1);
+        // Keep the partial last line at the index that puts the next read
+        // at the same offset within a cache line as its file offset: the
+        // kernel copies much faster then on some CPUs (5x on an AMD EPYC
+        // 7443). The buffer is page-aligned, so that is the file offset
+        // modulo 64. The bytes before it are skipped.
+        let rest = data.len() - nl - 1;
+        let mut at = ((*off - rest as u64) % READ_ALIGN) as usize;
+        if at > nl {
+          // Moving it there would leave the buffer full: keep it at the
+          // start, which frees `nl + 1` bytes, as before.
+          at = 0;
+        }
+        data.copy_within(nl + 1.., at);
+        data.truncate(at + rest);
+        *skip = at;
       }
     }
     let (fd, off) = (fd.clone(), *off);
@@ -410,13 +431,15 @@ impl WorkerThread<'_> {
   #[hotpath::measure]
   pub(crate) fn file_done(&mut self, id: usize, data: Vec<u8>, stopped: bool) {
     let cfg = &self.shared.cfg;
-    let Slot::File { path, fd, mut st, off, explicit, .. } = self.release(id)
+    let Slot::File { path, fd, mut st, off, explicit, skip, .. } =
+      self.release(id)
     else {
       unreachable!("file read for a non-file slot");
     };
     // Closes the file.
     drop(fd);
     if !stopped {
+      let data = &data[skip..];
       // The buffer holds the whole file if no earlier block was searched.
       let whole = off == data.len() as u64;
       let data_off = off - data.len() as u64;
@@ -424,7 +447,7 @@ impl WorkerThread<'_> {
         cfg,
         &self.re,
         &path,
-        &data,
+        data,
         data_off,
         whole,
         explicit,

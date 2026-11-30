@@ -378,6 +378,22 @@ fn a_low_open_file_limit_is_raised() {
   assert_eq!(lines(&out).len(), 900);
 }
 
+/// A block's last newline near the start of the buffer: the partial line
+/// after it cannot move to its aligned place, and stays at the start.
+#[test]
+fn a_newline_early_in_a_full_block() {
+  let t = Tree::new();
+  let mut data = b"ab\n".to_vec();
+  data.extend(std::iter::repeat_n(b'x', 300_000));
+  data.extend_from_slice(b" needle\nneedle\nlast\n");
+  t.file("f.txt", &data);
+  assert_eq!(lines(&t.run(&["-n", "-c", "needle", "f.txt"])), ["2"]);
+  assert_eq!(
+    lines(&t.run(&["-n", "^(ab|last|needle)$", "f.txt"])),
+    ["1:ab", "3:needle", "4:last"]
+  );
+}
+
 #[test]
 fn long_lines_and_files_larger_than_one_read() {
   let t = Tree::new();
