@@ -1112,6 +1112,14 @@ impl AsciiIcaseFinder {
       }
     }
 
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+      if haystack.len() >= n + 15 {
+        // SAFETY: `simd128` target feature is enabled at compile time.
+        return unsafe { self.find_simd128(haystack) };
+      }
+    }
+
     self.find_scalar(haystack, 0)
   }
 
@@ -1267,6 +1275,40 @@ impl AsciiIcaseFinder {
       self.find_scalar(haystack, i)
     }
   }
+
+  #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+  unsafe fn find_simd128(&self, haystack: &[u8]) -> Option<usize> {
+    use std::arch::wasm32::*;
+    let n = self.lower.len();
+    let end = haystack.len() - n + 1;
+    let ptr = haystack.as_ptr();
+    let r1 = self.rare1;
+    let r2 = self.rare2;
+
+    unsafe {
+      let v_lo1 = u8x16_splat(self.lower[r1]);
+      let v_m1 = u8x16_splat(self.mask[r1]);
+      let v_lo2 = u8x16_splat(self.lower[r2]);
+      let v_m2 = u8x16_splat(self.mask[r2]);
+
+      let mut i = 0usize;
+      while i + 16 <= end {
+        let a = v128_or(v128_load(ptr.add(i + r1) as *const v128), v_m1);
+        let b = v128_or(v128_load(ptr.add(i + r2) as *const v128), v_m2);
+        let eq = v128_and(u8x16_eq(a, v_lo1), u8x16_eq(b, v_lo2));
+        let mut bits = u8x16_bitmask(eq) as u32;
+        while bits != 0 {
+          let tz = bits.trailing_zeros() as usize;
+          if self.verify(haystack, i + tz) {
+            return Some(i + tz);
+          }
+          bits &= bits - 1;
+        }
+        i += 16;
+      }
+      self.find_scalar(haystack, i)
+    }
+  }
 }
 
 /// Counts `b'\n'` bytes in `buf` using SIMD when available.
@@ -1288,6 +1330,13 @@ pub(crate) fn count_newlines(buf: &[u8]) -> u64 {
     if buf.len() >= 64 {
       // SAFETY: SSE2 is always available on x86_64.
       return unsafe { count_newlines_sse2(buf) };
+    }
+  }
+  #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+  {
+    if buf.len() >= 64 {
+      // SAFETY: `simd128` target feature is enabled at compile time.
+      return unsafe { count_newlines_simd128(buf) };
     }
   }
   count_newlines_swar(buf)
@@ -1448,6 +1497,51 @@ unsafe fn count_newlines_sse2(buf: &[u8]) -> u64 {
       );
       total +=
         (_mm_cvtsi128_si64(s) + _mm_cvtsi128_si64(_mm_srli_si128(s, 8))) as u64;
+      rem -= iters * 64;
+    }
+    if rem > 0 {
+      total += count_newlines_swar(std::slice::from_raw_parts(ptr, rem));
+    }
+  }
+  total
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn count_newlines_simd128(buf: &[u8]) -> u64 {
+  use std::arch::wasm32::*;
+  let mut total = 0u64;
+  let mut ptr = buf.as_ptr();
+  let mut rem = buf.len();
+
+  unsafe {
+    let nl = u8x16_splat(b'\n');
+    let zero = u8x16_splat(0);
+    while rem >= 64 {
+      let iters = (rem / 64).min(255);
+      let mut a0 = zero;
+      let mut a1 = zero;
+      let mut a2 = zero;
+      let mut a3 = zero;
+      for _ in 0..iters {
+        a0 = i8x16_sub(a0, u8x16_eq(v128_load(ptr as *const v128), nl));
+        a1 = i8x16_sub(a1, u8x16_eq(v128_load(ptr.add(16) as *const v128), nl));
+        a2 = i8x16_sub(a2, u8x16_eq(v128_load(ptr.add(32) as *const v128), nl));
+        a3 = i8x16_sub(a3, u8x16_eq(v128_load(ptr.add(48) as *const v128), nl));
+        ptr = ptr.add(64);
+      }
+      let s01 = i16x8_add(
+        u16x8_extadd_pairwise_u8x16(a0),
+        u16x8_extadd_pairwise_u8x16(a1),
+      );
+      let s23 = i16x8_add(
+        u16x8_extadd_pairwise_u8x16(a2),
+        u16x8_extadd_pairwise_u8x16(a3),
+      );
+      let s = u32x4_extadd_pairwise_u16x8(i16x8_add(s01, s23));
+      total += u32x4_extract_lane::<0>(s) as u64
+        + u32x4_extract_lane::<1>(s) as u64
+        + u32x4_extract_lane::<2>(s) as u64
+        + u32x4_extract_lane::<3>(s) as u64;
       rem -= iters * 64;
     }
     if rem > 0 {
