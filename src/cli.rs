@@ -9,12 +9,11 @@ use std::{
   io::{self, IsTerminal},
 };
 
-use crate::sched::THREADS;
+use crate::{matcher::Matcher, sched::THREADS};
 use ignore::{
   overrides::{Override, OverrideBuilder},
   types::{Types, TypesBuilder},
 };
-use regex::bytes::{Regex, RegexBuilder};
 
 /// Default number of operations one worker keeps in flight while data comes
 /// from the cache.
@@ -35,7 +34,7 @@ pub(crate) enum Mode {
 }
 
 pub(crate) struct Config {
-  pub(crate) re: Regex,
+  pub(crate) matcher: Matcher,
   pub(crate) mode: Mode,
   /// Select the lines that do not match (`-v`).
   pub(crate) invert: bool,
@@ -58,8 +57,10 @@ pub(crate) struct Config {
   pub(crate) text: bool,
   /// File type filters (`-t`, `-T`).
   pub(crate) types: Types,
+  pub(crate) has_types: bool,
   /// Globs (`-g`).
   pub(crate) globs: Override,
+  pub(crate) has_globs: bool,
   pub(crate) threads: usize,
   /// Directory lister threads.
   pub(crate) listers: usize,
@@ -141,10 +142,16 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
   }
   let mut depth = DEFAULT_DEPTH;
   let mut listers: Option<usize> = None;
-  let mut types = TypesBuilder::new();
-  types.add_defaults();
+  let mut types: Option<TypesBuilder> = None;
   let mut type_list = false;
   let mut globs: Vec<String> = Vec::new();
+  fn get_types(types: &mut Option<TypesBuilder>) -> &mut TypesBuilder {
+    types.get_or_insert_with(|| {
+      let mut b = TypesBuilder::new();
+      b.add_defaults();
+      b
+    })
+  }
 
   let mut i = 0;
   let mut only_positional = false;
@@ -217,14 +224,14 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
       b"--no-ignore" => no_ignore = true,
       b"--text" => text = true,
       b"--type" => {
-        types.select(&String::from_utf8_lossy(&take(
+        get_types(&mut types).select(&String::from_utf8_lossy(&take(
           &mut i,
           &mut inline,
           "--type",
         )?));
       }
       b"--type-not" => {
-        types.negate(&String::from_utf8_lossy(&take(
+        get_types(&mut types).negate(&String::from_utf8_lossy(&take(
           &mut i,
           &mut inline,
           "--type-not",
@@ -298,9 +305,9 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
               if flag == b'e' {
                 patterns.push(utf8(val)?);
               } else if flag == b't' {
-                types.select(&String::from_utf8_lossy(&val));
+                get_types(&mut types).select(&String::from_utf8_lossy(&val));
               } else if flag == b'T' {
-                types.negate(&String::from_utf8_lossy(&val));
+                get_types(&mut types).negate(&String::from_utf8_lossy(&val));
               } else if flag == b'g' {
                 globs.push(String::from_utf8_lossy(&val).into());
               } else if flag == b'm' {
@@ -329,19 +336,28 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
   }
 
   if type_list {
-    for def in types.definitions() {
+    for def in get_types(&mut types).definitions() {
       println!("{}: {}", def.name(), def.globs().join(", "));
     }
     std::process::exit(0);
   }
-  let types = types.build().map_err(|e| e.to_string())?;
-  // As ripgrep: globs are relative to the current directory.
-  let mut ob =
-    OverrideBuilder::new(std::env::current_dir().unwrap_or_default());
-  for g in &globs {
-    ob.add(g).map_err(|e| e.to_string())?;
-  }
-  let globs = ob.build().map_err(|e| e.to_string())?;
+  let has_types = types.is_some();
+  let types = match types {
+    Some(t) => t.build().map_err(|e| e.to_string())?,
+    None => Types::empty(),
+  };
+  let has_globs = !globs.is_empty();
+  let globs = if has_globs {
+    // As ripgrep: globs are relative to the current directory.
+    let mut ob =
+      OverrideBuilder::new(std::env::current_dir().unwrap_or_default());
+    for g in &globs {
+      ob.add(g).map_err(|e| e.to_string())?;
+    }
+    ob.build().map_err(|e| e.to_string())?
+  } else {
+    Override::empty()
+  };
 
   // With --files, every argument is a path.
   if list_files {
@@ -355,7 +371,7 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
   }
   let parts: Vec<String> = patterns
     .iter()
-    .map(|p| if fixed { regex::escape(p) } else { p.clone() })
+    .map(|p| if fixed { regex_syntax::escape(p) } else { p.clone() })
     .map(|p| if word { format!(r"\b(?:{p})\b") } else { p })
     .collect();
   let pattern = if parts.len() == 1 {
@@ -366,13 +382,7 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
   if smart && !icase {
     icase = !patterns.iter().any(|p| p.chars().any(char::is_uppercase));
   }
-  let re = RegexBuilder::new(&pattern)
-    .multi_line(true)
-    .case_insensitive(icase)
-    .size_limit(100 << 20)
-    .dfa_size_limit(1000 << 20)
-    .build()
-    .map_err(|e| e.to_string())?;
+  let matcher = Matcher::new(&pattern, icase)?;
 
   // Without a filename choice, show names unless the only path is one file.
   let with_filename = with_filename.unwrap_or_else(|| {
@@ -383,7 +393,7 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
 
   let tty = io::stdout().is_terminal();
   let cfg = Config {
-    re,
+    matcher,
     mode,
     invert,
     // As ripgrep: with -v, whole lines are shown.
@@ -399,7 +409,9 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
     no_ignore,
     text,
     types,
+    has_types,
     globs,
+    has_globs,
     // Without threads, `-j` has no effect.
     threads: if THREADS { threads.max(1) } else { 1 },
     depth: depth.max(1),
@@ -413,7 +425,7 @@ impl Config {
   /// A configuration for unit tests: `pattern` in `mode`, piped output.
   pub(crate) fn for_test(pattern: &str, mode: Mode) -> Self {
     Config {
-      re: RegexBuilder::new(pattern).multi_line(true).build().unwrap(),
+      matcher: Matcher::new(pattern, false).unwrap(),
       mode,
       invert: false,
       only_matching: false,
@@ -427,7 +439,9 @@ impl Config {
       no_ignore: false,
       text: false,
       types: Types::empty(),
+      has_types: false,
       globs: Override::empty(),
+      has_globs: false,
       threads: 1,
       listers: 1,
       depth: DEFAULT_DEPTH,

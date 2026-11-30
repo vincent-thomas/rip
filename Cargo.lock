@@ -550,7 +550,8 @@ dependencies = [
  "lio",
  "memchr",
  "mimalloc",
- "regex",
+ "regex-automata",
+ "regex-syntax",
 ]
 
 [[package]]

@@ -4,18 +4,21 @@ use std::{
   io::{self},
   sync::{
     Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
   },
 };
 
 use lio::api::{self, resource::Resource};
 
 use crate::{
-  cli::Mode,
-  output::{OUT_FLUSH, finish, flush, write_line},
+  cli::{Config, Mode},
+  output::{
+    LINE_NO_COLOR, MATCH_COLOR, OUT_FLUSH, PATH_COLOR, RESET, colored, finish,
+    flush, itoa, write_line, write_line_body,
+  },
   search::{SearchState, binary_cut, scan, strip_bom},
   walk::Work,
-  worker::{Ev, Slot, Tail, WorkerThread},
+  worker::{Ev, POOL_MAX_CAP, Slot, Tail, WorkerThread},
 };
 
 /// Files at least this large are searched in ranges, on several threads.
@@ -30,6 +33,20 @@ pub(crate) const RANGE_SLACK: usize = 64 * 1024;
 /// Ranges one worker keeps in flight (their buffers are large).
 pub(crate) const MAX_RANGES: usize = 4;
 
+/// Ordered writer state for a [`BigFile`]. Protected by a mutex so ranges are
+/// always formatted and flushed to stdout in strict file order while other
+/// workers continue reading and searching later ranges.
+pub(crate) struct BigWriter {
+  next: usize,
+  lines_before: u64,
+  count: u64,
+  binary_at: Option<u64>,
+  binary_hits: u64,
+  headed: bool,
+  stopped: bool,
+  out: Vec<u8>,
+}
+
 /// A file large enough to search in ranges on several threads. Each range
 /// owns the lines that start inside it.
 pub(crate) struct BigFile {
@@ -37,10 +54,20 @@ pub(crate) struct BigFile {
   pub(crate) explicit: bool,
   pub(crate) fd: Resource,
   pub(crate) size: u64,
+  /// Pre-formatted `<path>:` prefix (including color escapes) when showing
+  /// line numbers without headings.
+  pub(crate) path_prefix: Vec<u8>,
+  /// Whether completed prefix ranges can be flushed incrementally to stdout.
+  pub(crate) can_stream_flush: bool,
+  /// Set once output for this file is complete (`-l` hit or binary NUL), so
+  /// remaining queued ranges can skip I/O and searching.
+  pub(crate) stop: AtomicBool,
   /// The result of each range, filled as ranges finish in any order.
   pub(crate) results: Vec<Mutex<Option<RangeResult>>>,
+  /// Drains contiguous finished ranges in file order.
+  pub(crate) writer: Mutex<BigWriter>,
   /// Ranges not yet finished. The thread that finishes the last one writes
-  /// the output, in file order.
+  /// any remaining output and runs `finish()`.
   pub(crate) left: AtomicUsize,
 }
 
@@ -50,10 +77,14 @@ pub(crate) struct RangeResult {
   pub(crate) count: u64,
   /// Lines in the range (counted only with line numbers).
   pub(crate) newlines: u64,
-  /// The matching lines, each ended by a newline.
+  /// Pre-formatted output bytes:
+  /// - When `!cfg.line_numbers`: complete ready-to-write output lines.
+  /// - When `cfg.line_numbers`: pre-colored / `-o`-split line bodies (each
+  ///   terminated by `\n`), indexed by `entries`.
   pub(crate) lines: Vec<u8>,
-  /// The line number of each matching line, within the range.
-  pub(crate) line_nos: Vec<u64>,
+  /// `(relative_line_no, end_offset_in_lines)` for each output line when
+  /// `cfg.line_numbers` is true.
+  pub(crate) entries: Vec<(u64, usize)>,
   /// File offset of a NUL byte in the range: output stops there, as in
   /// ripgrep.
   pub(crate) binary_at: Option<u64>,
@@ -112,6 +143,96 @@ pub(crate) fn owned_lines(
   if from < e && from < to { from..to } else { 0..0 }
 }
 
+fn append_range_output(
+  cfg: &Config,
+  big: &BigFile,
+  r: &RangeResult,
+  w: &mut BigWriter,
+) {
+  if cfg.mode != Mode::Lines || r.lines.is_empty() {
+    return;
+  }
+  if cfg.heading && !w.headed {
+    w.headed = true;
+    w.out.push(b'\n');
+    colored(cfg, PATH_COLOR, &big.path, &mut w.out);
+    w.out.push(b'\n');
+  }
+  if !cfg.line_numbers {
+    w.out.extend_from_slice(&r.lines);
+    if big.can_stream_flush && w.out.len() >= OUT_FLUSH {
+      flush(&mut w.out);
+    }
+    return;
+  }
+
+  let path_prefix = &big.path_prefix;
+  let lines_before = w.lines_before;
+  let est_per_line = path_prefix.len() + if cfg.color { 28 } else { 12 };
+  w.out.reserve(r.lines.len() + r.entries.len() * est_per_line);
+
+  let mut num_buf = [0u8; 20];
+  let mut start = 0usize;
+  if !cfg.color && path_prefix.is_empty() {
+    for &(rel_no, end) in &r.entries {
+      let num = itoa(lines_before + rel_no, &mut num_buf);
+      w.out.extend_from_slice(num);
+      w.out.push(b':');
+      w.out.extend_from_slice(&r.lines[start..end]);
+      start = end;
+    }
+  } else if !cfg.color {
+    for &(rel_no, end) in &r.entries {
+      let num = itoa(lines_before + rel_no, &mut num_buf);
+      w.out.extend_from_slice(path_prefix);
+      w.out.extend_from_slice(num);
+      w.out.push(b':');
+      w.out.extend_from_slice(&r.lines[start..end]);
+      start = end;
+    }
+  } else {
+    for &(rel_no, end) in &r.entries {
+      let num = itoa(lines_before + rel_no, &mut num_buf);
+      w.out.extend_from_slice(path_prefix);
+      w.out.extend_from_slice(LINE_NO_COLOR);
+      w.out.extend_from_slice(num);
+      w.out.extend_from_slice(RESET);
+      w.out.push(b':');
+      w.out.extend_from_slice(&r.lines[start..end]);
+      start = end;
+    }
+  }
+  if big.can_stream_flush && w.out.len() >= OUT_FLUSH {
+    flush(&mut w.out);
+  }
+}
+
+fn drain_ready(cfg: &Config, big: &BigFile, w: &mut BigWriter) {
+  while w.next < big.results.len() && !w.stopped {
+    let Some(r) =
+      big.results[w.next].lock().unwrap_or_else(|e| e.into_inner()).take()
+    else {
+      break;
+    };
+    w.count += r.count;
+    append_range_output(cfg, big, &r, w);
+    w.lines_before += r.newlines;
+    w.next += 1;
+    if r.binary_at.is_some() {
+      w.binary_at = r.binary_at;
+      w.binary_hits = r.binary_hits;
+      w.stopped = true;
+      big.stop.store(true, Ordering::Release);
+      break;
+    }
+    if cfg.mode == Mode::Files && w.count > 0 {
+      w.stopped = true;
+      big.stop.store(true, Ordering::Release);
+      break;
+    }
+  }
+}
+
 /// The parts of a worker that search a big file in ranges.
 impl WorkerThread<'_> {
   pub(crate) fn read_range(
@@ -148,21 +269,47 @@ impl WorkerThread<'_> {
     };
     // Split the file into ranges that any worker can take.
     let n = size.div_ceil(RANGE) as usize;
+    let file_path = std::mem::take(path);
+    let cfg = &self.shared.cfg;
+    let mut path_prefix = Vec::new();
+    if cfg.line_numbers && !cfg.heading && cfg.with_filename {
+      colored(cfg, PATH_COLOR, &file_path, &mut path_prefix);
+      path_prefix.push(b':');
+    }
     let big = Arc::new(BigFile {
-      path: std::mem::take(path),
+      path: file_path,
       explicit: *explicit,
       fd: fd.clone(),
       size,
+      path_prefix,
+      can_stream_flush: !cfg.heading,
+      stop: AtomicBool::new(false),
       results: (0..n).map(|_| Mutex::new(None)).collect(),
+      writer: Mutex::new(BigWriter {
+        next: 0,
+        lines_before: 0,
+        count: 0,
+        binary_at: None,
+        binary_hits: 0,
+        headed: false,
+        stopped: false,
+        out: Vec::with_capacity(if cfg.mode == Mode::Lines {
+          2 * OUT_FLUSH
+        } else {
+          0
+        }),
+      }),
       left: AtomicUsize::new(n),
     });
     self.recycle(data);
-    self.shared.pending.fetch_add(n, Ordering::AcqRel);
+    if n > 1 {
+      self.shared.pending.0.fetch_add(n - 1, Ordering::AcqRel);
+    }
     for idx in (0..n).rev() {
       self.local.push(Work::Range(big.clone(), idx));
     }
-    self.shared.park.wake();
-    self.release(id);
+    self.shared.park.0.wake();
+    self.take(id);
   }
 
   #[hotpath::measure]
@@ -171,6 +318,15 @@ impl WorkerThread<'_> {
       unreachable!("range read for a non-range slot");
     };
     let (big, idx) = (big.clone(), *idx);
+    if big.stop.load(Ordering::Acquire) {
+      self.ranges -= 1;
+      if data.capacity() <= POOL_MAX_CAP {
+        self.range_pool.push(data);
+      }
+      self.release(id);
+      self.range_skip(&big);
+      return;
+    }
     let start = idx as u64 * RANGE;
     let end = (start + RANGE).min(big.size);
     let base = range_base(start);
@@ -209,26 +365,54 @@ impl WorkerThread<'_> {
       let cut = binary_cut(region, region_off, z);
       if big.explicit {
         let mut rest = SearchState::default();
-        scan(cfg, &self.re, &region[cut..], &mut rest, &mut |_, _| {});
+        scan(cfg, &mut self.ms, &region[cut..], &mut rest, &mut |_, _, _| {});
         r.binary_hits = rest.count;
       }
       region = &region[..cut];
     }
     let mut st = SearchState::default();
-    let (lines, line_nos) = (&mut r.lines, &mut r.line_nos);
-    scan(cfg, &self.re, region, &mut st, &mut |line_no, line| {
-      line_nos.push(line_no);
-      lines.extend_from_slice(line);
-      lines.push(b'\n');
-    });
+    if cfg.mode != Mode::Lines {
+      scan(cfg, &mut self.ms, region, &mut st, &mut |_, _, _| {});
+    } else if !cfg.line_numbers {
+      // Without line numbers, each worker formats complete output lines in
+      // parallel. The heading (if any) is emitted once by the ordered writer.
+      let mut headed = true;
+      let out = &mut r.lines;
+      let path = &big.path;
+      scan(cfg, &mut self.ms, region, &mut st, &mut |ms, line_no, line| {
+        write_line(cfg, ms, path, line_no, line, &mut headed, out);
+      });
+    } else if cfg.only_matching {
+      let (out, entries) = (&mut r.lines, &mut r.entries);
+      scan(cfg, &mut self.ms, region, &mut st, &mut |ms, line_no, line| {
+        cfg.matcher.find_all_in_line(ms, line, |s, e| {
+          if s < e {
+            colored(cfg, MATCH_COLOR, &line[s..e], out);
+          }
+          out.push(b'\n');
+          entries.push((line_no, out.len()));
+        });
+      });
+    } else {
+      // With line numbers, color matches (if enabled) in parallel and record
+      // each line's end offset so the ordered writer never re-scans or runs
+      // the regex.
+      let (out, entries) = (&mut r.lines, &mut r.entries);
+      scan(cfg, &mut self.ms, region, &mut st, &mut |ms, line_no, line| {
+        write_line_body(cfg, ms, line, out);
+        entries.push((line_no, out.len()));
+      });
+    }
     r.count = st.count;
     r.newlines = st.line_no;
-    self.range_pool.push(data);
+    if data.capacity() <= POOL_MAX_CAP {
+      self.range_pool.push(data);
+    }
     self.range_done(&big, idx, r);
   }
 
-  /// Stores the result of range `idx`. After the last range, writes the
-  /// file's output in order.
+  /// Stores the result of range `idx` and drains any contiguous completed
+  /// ranges in file order. The last range finishes the file.
   #[hotpath::measure]
   pub(crate) fn range_done(
     &mut self,
@@ -236,61 +420,39 @@ impl WorkerThread<'_> {
     idx: usize,
     r: RangeResult,
   ) {
-    *big.results[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
-    if big.left.fetch_sub(1, Ordering::AcqRel) != 1 {
-      return;
-    }
     let cfg = &self.shared.cfg;
-    let mut lines_before = 0;
-    let mut count = 0;
-    let mut binary_at = None;
-    let mut binary_hits = 0;
-    let mut headed = false;
-    for slot in &big.results {
-      let Some(r) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
-      else {
-        unreachable!("a range of a finished big file has no result");
-      };
-      count += r.count;
-      if cfg.mode == Mode::Lines {
-        let mut rest = &r.lines[..];
-        for &no in &r.line_nos {
-          let Some(nl) = memchr::memchr(b'\n', rest) else {
-            unreachable!("a stored line has no newline");
-          };
-          write_line(
-            cfg,
-            &self.re,
-            &big.path,
-            lines_before + no,
-            &rest[..nl],
-            &mut headed,
-            &mut self.out,
-          );
-          rest = &rest[nl + 1..];
-        }
-      }
-      lines_before += r.newlines;
-      if r.binary_at.is_some() {
-        binary_at = r.binary_at;
-        binary_hits = r.binary_hits;
-        break;
-      }
+    *big.results[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+    if let Ok(mut w) = big.writer.try_lock() {
+      drain_ready(cfg, big, &mut w);
     }
+    if big.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+      self.finish_big(big);
+    }
+  }
+
+  /// Finishes a range skipped because `big.stop` was already set.
+  pub(crate) fn range_skip(&mut self, big: &BigFile) {
+    if big.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+      self.finish_big(big);
+    }
+  }
+
+  fn finish_big(&mut self, big: &BigFile) {
+    let cfg = &self.shared.cfg;
+    let mut w = big.writer.lock().unwrap_or_else(|e| e.into_inner());
+    drain_ready(cfg, big, &mut w);
     let st = SearchState {
-      count,
+      count: w.count,
       lines: 0,
       line_no: 0,
-      binary_at,
-      binary_hits,
-      headed,
+      binary_at: w.binary_at,
+      binary_hits: w.binary_hits,
+      headed: w.headed,
     };
-    if finish(cfg, &big.path, big.explicit, &st, &mut self.out) {
-      self.shared.matched.store(true, Ordering::Relaxed);
+    if finish(cfg, &big.path, big.explicit, &st, &mut w.out) {
+      self.mark_matched();
     }
-    if self.out.len() >= OUT_FLUSH {
-      flush(&mut self.out);
-    }
+    flush(&mut w.out);
   }
 }
 

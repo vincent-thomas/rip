@@ -11,7 +11,17 @@ rust-version = "1.88"
 [dependencies]
 # Pinned to the lio commit rip was built and measured against.
 lio = { git = "https://github.com/vincent-thomas/lio", rev = "1c4f46ca358ea99785d70cee12134f9df334959e" }
-regex = "1.12"
+regex-automata = { version = "0.4", default-features = false, features = [
+  "std",
+  "syntax",
+  "perf",
+  "unicode",
+  "meta",
+  "nfa",
+  "hybrid",
+  "dfa-onepass",
+] }
+regex-syntax = "0.8"
 memchr = "2.7"
 crossbeam-deque = "0.8"
 ignore = "0.4"

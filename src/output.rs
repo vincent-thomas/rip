@@ -5,10 +5,9 @@ use std::{
   sync::atomic::{AtomicBool, Ordering},
 };
 
-use regex::bytes::Regex;
-
 use crate::{
   cli::{Config, Mode},
+  matcher::MatcherState,
   search::SearchState,
 };
 
@@ -73,7 +72,7 @@ pub(crate) fn colored(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_line(
   cfg: &Config,
-  re: &Regex,
+  ms: &mut MatcherState,
   path: &[u8],
   line_no: u64,
   line: &[u8],
@@ -89,26 +88,27 @@ pub(crate) fn write_line(
   }
   if cfg.only_matching {
     // As ripgrep, an empty match gives an empty line.
-    for m in re.find_iter(line) {
+    cfg.matcher.find_all_in_line(ms, line, |s, e| {
       prefix(cfg, path, line_no, out);
-      if !m.is_empty() {
-        colored(cfg, MATCH_COLOR, m.as_bytes(), out);
+      if s < e {
+        colored(cfg, MATCH_COLOR, &line[s..e], out);
       }
       out.push(b'\n');
-    }
+    });
     return;
   }
+  out.reserve(path.len() + line.len() + 32);
   prefix(cfg, path, line_no, out);
   if cfg.color {
     let mut at = 0;
-    for m in re.find_iter(line) {
-      if m.is_empty() {
-        continue;
+    cfg.matcher.find_all_in_line(ms, line, |s, e| {
+      if s == e {
+        return;
       }
-      out.extend_from_slice(&line[at..m.start()]);
-      colored(cfg, MATCH_COLOR, m.as_bytes(), out);
-      at = m.end();
-    }
+      out.extend_from_slice(&line[at..s]);
+      colored(cfg, MATCH_COLOR, &line[s..e], out);
+      at = e;
+    });
     out.extend_from_slice(&line[at..]);
   } else {
     out.extend_from_slice(line);
@@ -123,9 +123,41 @@ fn prefix(cfg: &Config, path: &[u8], line_no: u64, out: &mut Vec<u8>) {
     out.push(b':');
   }
   if cfg.line_numbers {
-    colored(cfg, LINE_NO_COLOR, itoa(line_no, &mut [0; 20]), out);
-    out.push(b':');
+    write_line_no(cfg, line_no, out);
   }
+}
+
+/// Appends `<line_no>:` (colored if `cfg.color`).
+#[inline]
+fn write_line_no(cfg: &Config, line_no: u64, out: &mut Vec<u8>) {
+  colored(cfg, LINE_NO_COLOR, itoa(line_no, &mut [0; 20]), out);
+  out.push(b':');
+}
+
+/// Appends the body of a matching line (with match colors if `cfg.color`) and
+/// a trailing newline.
+#[inline]
+pub(crate) fn write_line_body(
+  cfg: &Config,
+  ms: &mut MatcherState,
+  line: &[u8],
+  out: &mut Vec<u8>,
+) {
+  if cfg.color {
+    let mut at = 0;
+    cfg.matcher.find_all_in_line(ms, line, |s, e| {
+      if s == e {
+        return;
+      }
+      out.extend_from_slice(&line[at..s]);
+      colored(cfg, MATCH_COLOR, &line[s..e], out);
+      at = e;
+    });
+    out.extend_from_slice(&line[at..]);
+  } else {
+    out.extend_from_slice(line);
+  }
+  out.push(b'\n');
 }
 
 /// Writes the per-file output (for `-c` and `-l`, and the note that ends
@@ -181,14 +213,31 @@ pub(crate) fn finish(
   true
 }
 
+const DIGITS2: &[u8; 200] = b"\
+  0001020304050607080910111213141516171819\
+  2021222324252627282930313233343536373839\
+  4041424344454647484950515253545556575859\
+  6061626364656667686970717273747576777879\
+  8081828384858687888990919293949596979899";
+
+#[inline]
 pub(crate) fn itoa(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
   let mut i = buf.len();
-  loop {
-    i -= 1;
-    buf[i] = b'0' + (n % 10) as u8;
-    n /= 10;
-    if n == 0 {
-      return &buf[i..];
-    }
+  while n >= 100 {
+    let rem = ((n % 100) as usize) * 2;
+    n /= 100;
+    i -= 2;
+    buf[i] = DIGITS2[rem];
+    buf[i + 1] = DIGITS2[rem + 1];
   }
+  if n >= 10 {
+    let rem = (n as usize) * 2;
+    i -= 2;
+    buf[i] = DIGITS2[rem];
+    buf[i + 1] = DIGITS2[rem + 1];
+  } else {
+    i -= 1;
+    buf[i] = b'0' + n as u8;
+  }
+  &buf[i..]
 }

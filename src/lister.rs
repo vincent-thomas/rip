@@ -13,8 +13,9 @@ use lio::{
 };
 
 use crate::{
+  output::flush,
   sched::Shared,
-  walk::{Work, children},
+  walk::{DirEntries, DirMeta, Work, children},
   worker::{RDBUF_BYTES, RDBUF_ENTRIES},
 };
 
@@ -39,7 +40,10 @@ pub(crate) struct Lister<'a> {
   pub(crate) rdbuf: Option<ReadDirBuf>,
   pub(crate) names: Vec<u8>,
   pub(crate) entries: Vec<(usize, usize, Option<FileType>)>,
+  pub(crate) path_buf: Vec<u8>,
   pub(crate) work: Vec<Work>,
+  pub(crate) out: Vec<u8>,
+  pub(crate) matched: bool,
 }
 
 impl Lister<'_> {
@@ -51,57 +55,97 @@ impl Lister<'_> {
         Steal::Retry => continue,
         Steal::Empty => {
           if shared.done() {
+            flush(&mut self.out);
+            if self.matched {
+              shared.matched.store(true, Ordering::Relaxed);
+            }
             return;
           }
+          flush(&mut self.out);
           shared.lister_park.park(Duration::from_millis(20));
           continue;
         }
       };
-      match self.list(&fd) {
-        Ok(()) => {
-          children(
-            &shared.cfg,
-            &d,
-            &fd,
-            &self.names,
-            &self.entries,
-            &mut self.work,
-          );
-          let n = self.work.len();
-          if n > 0 {
-            shared.pending.fetch_add(n, Ordering::AcqRel);
-            for w in self.work.drain(..) {
-              shared.injector.push(w);
-            }
-            shared.park.wake();
-          }
-        }
-        Err(e) => shared.error(&d.path, &e),
-      }
+      self.process_dir(&d, &fd);
       shared.finish_item();
     }
   }
 
-  /// Reads all entries of directory `fd` into `names` and `entries`.
+  /// Reads all entries of directory `fd` and queues its children.
   #[hotpath::measure]
-  pub(crate) fn list(&mut self, fd: &Resource) -> io::Result<()> {
-    self.names.clear();
-    self.entries.clear();
-    loop {
-      let buf = self.rdbuf.take().unwrap_or_else(|| {
-        ReadDirBuf::with_capacity(RDBUF_BYTES, RDBUF_ENTRIES)
-      });
-      let rx = api::readdir(fd, buf).with_lio(&self.lio).send();
-      let buf = wait_one(&self.lio, rx)??;
+  fn process_dir(&mut self, d: &DirMeta, fd: &Resource) {
+    let shared = self.shared;
+    let buf = self
+      .rdbuf
+      .take()
+      .unwrap_or_else(|| ReadDirBuf::with_capacity(RDBUF_BYTES, RDBUF_ENTRIES));
+    let rx = api::readdir(fd, buf).with_lio(&self.lio).send();
+    let buf = match wait_one(&self.lio, rx) {
+      Ok(Ok(buf)) => buf,
+      Ok(Err(e)) | Err(e) => {
+        shared.error(&d.path, &e);
+        return;
+      }
+    };
+    if buf.result.eof {
+      // Fast path: directory fit in one `readdir` call; read directly from
+      // `buf` without copying names or entries.
+      children(
+        &shared.cfg,
+        d,
+        fd,
+        DirEntries::Buf(&buf),
+        &mut self.path_buf,
+        &mut self.work,
+        &mut self.out,
+        &mut self.matched,
+      );
+      self.rdbuf = Some(buf);
+    } else {
+      self.names.clear();
+      self.entries.clear();
       for e in buf.iter() {
         self.entries.push((self.names.len(), e.name.len(), e.file_type));
         self.names.extend_from_slice(e.name);
       }
-      let eof = buf.result.eof;
-      self.rdbuf = Some(buf);
-      if eof {
-        return Ok(());
+      let mut cur = buf;
+      loop {
+        let rx = api::readdir(fd, cur).with_lio(&self.lio).send();
+        cur = match wait_one(&self.lio, rx) {
+          Ok(Ok(b)) => b,
+          Ok(Err(e)) | Err(e) => {
+            shared.error(&d.path, &e);
+            return;
+          }
+        };
+        for e in cur.iter() {
+          self.entries.push((self.names.len(), e.name.len(), e.file_type));
+          self.names.extend_from_slice(e.name);
+        }
+        if cur.result.eof {
+          self.rdbuf = Some(cur);
+          break;
+        }
       }
+      children(
+        &shared.cfg,
+        d,
+        fd,
+        DirEntries::Collected { names: &self.names, entries: &self.entries },
+        &mut self.path_buf,
+        &mut self.work,
+        &mut self.out,
+        &mut self.matched,
+      );
+    }
+
+    let n = self.work.len();
+    if n > 0 {
+      shared.pending.0.fetch_add(n, Ordering::AcqRel);
+      for w in self.work.drain(..) {
+        shared.injector.push(w);
+      }
+      shared.park.0.wake();
     }
   }
 }
