@@ -1,4 +1,4 @@
-//! lrg: a recursive line searcher built on lio.
+//! rip: a recursive line searcher built on lio.
 //!
 //! Each worker thread owns one `Lio` driver (one io_uring ring on Linux) and
 //! keeps many directory and file operations in flight, so one kernel entry
@@ -107,7 +107,7 @@ fn main() -> ExitCode {
         eprint!("{USAGE}");
         return ExitCode::from(2);
       }
-      eprintln!("lrg: {msg}");
+      eprintln!("rip: {msg}");
       return ExitCode::from(2);
     }
   };
@@ -148,7 +148,7 @@ fn main() -> ExitCode {
         pending += 1;
       }
       Err(e) => {
-        eprintln!("lrg: {}: {e}", String::from_utf8_lossy(&open_path));
+        eprintln!("rip: {}: {e}", String::from_utf8_lossy(&open_path));
         early_error = true;
       }
     }
@@ -176,7 +176,7 @@ fn main() -> ExitCode {
   let new_lio = |cap: usize| match Lio::new(cap) {
     Ok(l) => l,
     Err(e) => {
-      eprintln!("lrg: cannot start io driver: {e}");
+      eprintln!("rip: cannot start io driver: {e}");
       std::process::exit(2);
     }
   };
@@ -245,7 +245,7 @@ fn main() -> ExitCode {
   if implicit && !shared.searched.load(Ordering::Relaxed) {
     // As ripgrep, this counts as an error.
     eprintln!(
-      "lrg: No files were searched, which means lrg probably applied a \
+      "rip: No files were searched, which means rip probably applied a \
        filter you didn't expect."
     );
     shared.errored.store(true, Ordering::Relaxed);

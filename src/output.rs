@@ -37,7 +37,7 @@ pub(crate) fn flush(out: &mut Vec<u8>) {
     if e.kind() == io::ErrorKind::BrokenPipe {
       std::process::exit(0);
     }
-    eprintln!("lrg: {e}");
+    eprintln!("rip: {e}");
     std::process::exit(2);
   }
   out.clear();

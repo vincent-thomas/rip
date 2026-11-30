@@ -18,8 +18,8 @@ use crate::{
 };
 
 /// Lets idle threads sleep until new work arrives.
-/// Whether lrg runs on several threads. A WASI component has one thread, so
-/// there lrg runs one worker on the main thread and no lister threads.
+/// Whether rip runs on several threads. A WASI component has one thread, so
+/// there rip runs one worker on the main thread and no lister threads.
 pub(crate) const THREADS: bool = cfg!(not(target_os = "wasi"));
 
 pub(crate) struct Parker {
@@ -112,6 +112,6 @@ impl Shared {
   pub(crate) fn error(&self, path: &[u8], err: &io::Error) {
     self.errored.store(true, Ordering::Relaxed);
     let shown = if path.is_empty() { b".".as_slice() } else { path };
-    eprintln!("lrg: {}: {err}", String::from_utf8_lossy(shown));
+    eprintln!("rip: {}: {err}", String::from_utf8_lossy(shown));
   }
 }
