@@ -104,6 +104,17 @@ fn options_and_exit_codes() {
   );
   assert_eq!(lines(&t.run(&["-o", "-c", "[a-z]", "a.txt"])), ["17"]);
   assert_eq!(lines(&t.run(&["-o", "-v", "^foo", "a.txt"])), ["Foo bar"]);
+  assert_eq!(
+    lines(&t.run(&["-m", "2", "-n", "oo", "a.txt"])),
+    ["1:Foo bar", "2:foobar"]
+  );
+  // -m counts lines, also where -o -c counts matches.
+  assert_eq!(lines(&t.run(&["-m1", "-o", "-c", "[a-z]", "a.txt"])), ["5"]);
+  assert_eq!(
+    lines(&t.run(&["-m", "1", "-v", "-n", "^F", "a.txt"])),
+    ["2:foobar"]
+  );
+  assert_eq!(t.run(&["-m", "0", "o", "a.txt"]).status.code(), Some(1));
   assert_eq!(t.run(&["zzz"]).status.code(), Some(1));
   assert_eq!(t.run(&["x", "missing.txt"]).status.code(), Some(2));
   assert_eq!(t.run(&["(unclosed"]).status.code(), Some(2));
@@ -282,6 +293,7 @@ fn big_file_ranges_match_streaming() {
     &["-v", "-c", "a"],
     &["-o", "-n", "a+"],
     &["-o", "-c", "a+"],
+    &["-m", "1000", "-n", "needle"],
   ] {
     let mut multi = args.to_vec();
     multi.extend(["-j", "4", "big.txt"]);

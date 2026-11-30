@@ -331,14 +331,17 @@ impl WorkerThread<'_> {
 
   #[hotpath::measure]
   pub(crate) fn file_read(&mut self, id: usize, n: usize, data: Vec<u8>) {
-    let threads = self.shared.cfg.threads;
+    // With -m, the search usually stops early: ranges would read the whole
+    // file.
+    let split =
+      self.shared.cfg.threads > 1 && self.shared.cfg.max_count.is_none();
     let Some(Slot::File { fd: Some(fd), off, held, .. }) = &mut self.slots[id]
     else {
       unreachable!("file read for an unopened file slot");
     };
     *off += n as u64;
     if n > 0 && data.len() == data.capacity() {
-      if *off == n as u64 && threads > 1 {
+      if *off == n as u64 && split {
         // The first block is full: check the size, since a big file is
         // faster searched in ranges on several threads.
         *held = data;
