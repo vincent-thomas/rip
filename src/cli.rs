@@ -148,7 +148,15 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
 
   let mut i = 0;
   let mut only_positional = false;
-  let take = |i: &mut usize, flag: &str| -> Result<Vec<u8>, String> {
+  // The value of an option: the part after `=` (`--glob=*.rs`), else the
+  // next argument.
+  let take = |i: &mut usize,
+              inline: &mut Option<Vec<u8>>,
+              flag: &str|
+   -> Result<Vec<u8>, String> {
+    if let Some(v) = inline.take() {
+      return Ok(v);
+    }
     *i += 1;
     args.get(*i).cloned().ok_or_else(|| format!("{flag} needs a value"))
   };
@@ -163,9 +171,18 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
       i += 1;
       continue;
     }
+    // `--name=value` gives `--name` its value.
+    let (a, mut inline) = match a.iter().position(|&c| c == b'=') {
+      Some(eq) if a.starts_with(b"--") => {
+        (a[..eq].to_vec(), Some(a[eq + 1..].to_vec()))
+      }
+      _ => (a, None),
+    };
     match a.as_slice() {
       b"--" => only_positional = true,
-      b"--regexp" => patterns.push(utf8(take(&mut i, "--regexp")?)?),
+      b"--regexp" => {
+        patterns.push(utf8(take(&mut i, &mut inline, "--regexp")?)?)
+      }
       b"--fixed-strings" => fixed = true,
       b"--ignore-case" => icase = true,
       b"--smart-case" => smart = true,
@@ -177,7 +194,7 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
       b"--heading" => heading = Some(true),
       b"--no-heading" => heading = Some(false),
       b"--color" => {
-        color = match take(&mut i, "--color")?.as_slice() {
+        color = match take(&mut i, &mut inline, "--color")?.as_slice() {
           b"always" => Some(true),
           b"never" => Some(false),
           b"auto" => None,
@@ -187,7 +204,7 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
       b"--count" => mode = Mode::Count,
       b"--max-count" => {
         max_count = Some(
-          String::from_utf8_lossy(&take(&mut i, "--max-count")?)
+          String::from_utf8_lossy(&take(&mut i, &mut inline, "--max-count")?)
             .parse()
             .map_err(|_| "--max-count needs a number".to_string())?,
         )
@@ -200,28 +217,37 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
       b"--no-ignore" => no_ignore = true,
       b"--text" => text = true,
       b"--type" => {
-        types.select(&String::from_utf8_lossy(&take(&mut i, "--type")?));
+        types.select(&String::from_utf8_lossy(&take(
+          &mut i,
+          &mut inline,
+          "--type",
+        )?));
       }
       b"--type-not" => {
-        types.negate(&String::from_utf8_lossy(&take(&mut i, "--type-not")?));
+        types.negate(&String::from_utf8_lossy(&take(
+          &mut i,
+          &mut inline,
+          "--type-not",
+        )?));
       }
       b"--type-list" => type_list = true,
-      b"--glob" => {
-        globs.push(String::from_utf8_lossy(&take(&mut i, "--glob")?).into())
-      }
+      b"--glob" => globs.push(
+        String::from_utf8_lossy(&take(&mut i, &mut inline, "--glob")?).into(),
+      ),
       b"--threads" => {
-        threads = String::from_utf8_lossy(&take(&mut i, "--threads")?)
-          .parse()
-          .map_err(|_| "--threads needs a number".to_string())?
+        threads =
+          String::from_utf8_lossy(&take(&mut i, &mut inline, "--threads")?)
+            .parse()
+            .map_err(|_| "--threads needs a number".to_string())?
       }
       b"--depth" => {
-        depth = String::from_utf8_lossy(&take(&mut i, "--depth")?)
+        depth = String::from_utf8_lossy(&take(&mut i, &mut inline, "--depth")?)
           .parse()
           .map_err(|_| "--depth needs a number".to_string())?
       }
       b"--listers" => {
         listers = Some(
-          String::from_utf8_lossy(&take(&mut i, "--listers")?)
+          String::from_utf8_lossy(&take(&mut i, &mut inline, "--listers")?)
             .parse()
             .map_err(|_| "--listers needs a number".to_string())?,
         )
@@ -265,7 +291,7 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
               let flag = short[j];
               let rest = &short[j + 1..];
               let val = if rest.is_empty() {
-                take(&mut i, &format!("-{}", flag as char))?
+                take(&mut i, &mut inline, &format!("-{}", flag as char))?
               } else {
                 rest.to_vec()
               };
@@ -295,6 +321,9 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
           j += 1;
         }
       }
+    }
+    if inline.is_some() {
+      return Err(format!("{} takes no value", String::from_utf8_lossy(&a)));
     }
     i += 1;
   }
