@@ -49,6 +49,7 @@ pub(crate) fn search_lines(
   st: &mut SearchState,
   out: &mut Vec<u8>,
 ) -> bool {
+  let buf = strip_bom(buf, off);
   let mut headed = st.headed;
   // ripgrep counts all matches of a file named on the command line.
   if cfg.text || (explicit && cfg.mode == Mode::Count) {
@@ -82,6 +83,15 @@ pub(crate) fn search_lines(
       more
     }
     Some(z) => stop_at_binary(cfg, re, path, buf, off, z, explicit, st, out),
+  }
+}
+
+/// `buf` without the UTF-8 byte order mark that starts a file, if it starts
+/// at file offset `off` 0. ripgrep drops the mark before the search.
+pub(crate) fn strip_bom(buf: &[u8], off: u64) -> &[u8] {
+  match buf.strip_prefix(b"\xef\xbb\xbf") {
+    Some(rest) if off == 0 => rest,
+    _ => buf,
   }
 }
 
@@ -251,7 +261,7 @@ fn scan_inverted(
 
 #[cfg(test)]
 mod tests {
-  use super::{SearchState, binary_cut, scan, search_lines};
+  use super::{SearchState, binary_cut, scan, search_lines, strip_bom};
   use crate::cli::{Config, Mode};
 
   /// The matching lines of `buf` with their line numbers.
@@ -307,6 +317,14 @@ mod tests {
       scan(&cfg, &cfg.re, block, &mut st, &mut |n, _| nos.push(n));
     }
     assert_eq!(nos, [2, 5]);
+  }
+
+  #[test]
+  fn a_byte_order_mark_starts_no_line() {
+    let buf = b"\xef\xbb\xbf^x\n";
+    assert_eq!(strip_bom(buf, 0), b"^x\n");
+    // Only at the start of the file.
+    assert_eq!(strip_bom(buf, 5), buf);
   }
 
   #[test]
