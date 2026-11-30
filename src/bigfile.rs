@@ -13,7 +13,7 @@ use lio::api::{self, resource::Resource};
 use crate::{
   cli::Mode,
   output::{OUT_FLUSH, finish, flush, write_line},
-  search::{SearchState, binary_cut, scan},
+  search::{SearchState, binary_cut, scan, strip_bom},
   walk::Work,
   worker::{Ev, Slot, Tail, WorkerThread},
 };
@@ -172,8 +172,13 @@ impl WorkerThread<'_> {
     self.release(id);
 
     let lines = owned_lines(&data, start, end, base, big.size);
-    let from = lines.start;
+    let mut from = lines.start;
     let mut region = &data[lines];
+    if base == 0 {
+      let rest = strip_bom(region, 0);
+      from += region.len() - rest.len();
+      region = rest;
+    }
 
     let cfg = &self.shared.cfg;
     let mut r = RangeResult::default();

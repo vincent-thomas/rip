@@ -326,6 +326,27 @@ fn big_file_ranges_match_streaming() {
 }
 
 #[test]
+fn a_utf8_byte_order_mark_is_dropped() {
+  let t = Tree::new();
+  t.file("a.txt", b"\xef\xbb\xbfneedle\nx\xef\xbb\xbf\n");
+  // Only the mark at the start of the file goes.
+  assert_eq!(
+    String::from_utf8(t.run(&["-n", "^needle|x", "a.txt"]).stdout).unwrap(),
+    "1:needle\n2:x\u{feff}\n"
+  );
+  // A big file, searched in ranges and in one stream.
+  let mut data = b"\xef\xbb\xbfneedle first\n".to_vec();
+  while data.len() < 20 << 20 {
+    data.extend_from_slice(b"filler line\n");
+  }
+  t.file("big.txt", &data);
+  for j in ["1", "4"] {
+    let out = t.run(&["-n", "-j", j, "^needle", "big.txt"]);
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "1:needle first\n");
+  }
+}
+
+#[test]
 fn long_lines_and_files_larger_than_one_read() {
   let t = Tree::new();
   let mut data = Vec::new();
