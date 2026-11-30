@@ -9,6 +9,7 @@ use std::{
   sync::Arc,
 };
 
+use ignore::Match;
 use lio::api::{FileType, resource::Resource};
 
 use crate::{
@@ -92,12 +93,19 @@ pub(crate) fn children(
       FileType::File => false,
       _ => continue,
     };
-    // A whitelist rule wins over the hidden-file rule, as in ripgrep.
-    match ignore_match(ign.as_ref(), &child, is_dir) {
+    // As in ripgrep: ignore rules first, then file types. A whitelist
+    // rule or a selected type wins over the hidden-file rule.
+    let mut whitelisted = match ignore_match(ign.as_ref(), &child, is_dir) {
       Some(true) => continue,
-      Some(false) => {}
-      None if !cfg.hidden && n.first() == Some(&b'.') => continue,
-      None => {}
+      w => w == Some(false),
+    };
+    match cfg.types.matched(OsStr::from_bytes(n), is_dir) {
+      Match::Ignore(_) => continue,
+      Match::Whitelist(_) => whitelisted = true,
+      Match::None => {}
+    }
+    if !whitelisted && !cfg.hidden && n.first() == Some(&b'.') {
+      continue;
     }
     let Ok(cname) = CString::new(n) else { continue };
     out.push(if is_dir {

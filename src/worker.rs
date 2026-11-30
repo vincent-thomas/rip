@@ -189,6 +189,7 @@ impl WorkerThread<'_> {
         .when_done(move |r| q.borrow_mut().push(Ev::DirOpen(id, r)));
       }
       Work::File(f) => {
+        self.shared.searched.store(true, Ordering::Relaxed);
         let slot = Slot::File {
           path: f.path,
           fd: None,

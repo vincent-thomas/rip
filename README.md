@@ -118,8 +118,10 @@ enabled.
   by a few lines. NUL bytes in the first 64 KiB behave the same.
 - Not implemented: global gitignore files, `.gitignore` files in parent
   directories of the search root, following symlinks, context lines (`-A`,
-  `-B`, `-C`), replacements, file type filters (`-t`), globs (`-g`), PCRE2,
-  and multiline search.
+  `-B`, `-C`), replacements, custom file types (`--type-add`), globs (`-g`),
+  PCRE2, and multiline search.
+- File types come from the `ignore` crate lrg is built with. A newer crate
+  can know more types, or more globs for a type, than ripgrep 14.1.0.
 - A pattern that contains a NUL byte is not rejected as ripgrep does.
 - Fast only on Linux: the speed comes from the io_uring backend. The WASI
   build works on one thread (see [WASI](#wasi)).

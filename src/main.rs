@@ -91,6 +91,7 @@ fn main() -> ExitCode {
   let mut pending = 0;
   let mut early_error = false;
   // No path means the current directory, shown without a "./" prefix.
+  let implicit = roots.is_empty();
   let roots: Vec<(Vec<u8>, Vec<u8>)> = if roots.is_empty() {
     vec![(b".".to_vec(), Vec::new())]
   } else {
@@ -142,6 +143,7 @@ fn main() -> ExitCode {
     pending: AtomicUsize::new(pending),
     park: Parker::new(),
     matched: AtomicBool::new(false),
+    searched: AtomicBool::new(false),
     errored: AtomicBool::new(early_error),
   };
 
@@ -212,6 +214,15 @@ fn main() -> ExitCode {
         }
       }
     });
+  }
+
+  if implicit && !shared.searched.load(Ordering::Relaxed) {
+    // As ripgrep, this counts as an error.
+    eprintln!(
+      "lrg: No files were searched, which means lrg probably applied a \
+       filter you didn't expect."
+    );
+    shared.errored.store(true, Ordering::Relaxed);
   }
 
   // As ripgrep: 2 after any error, else 0 on a match, else 1.
