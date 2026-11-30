@@ -115,6 +115,13 @@ fn options_and_exit_codes() {
     ["2:foobar"]
   );
   assert_eq!(t.run(&["-m", "0", "o", "a.txt"]).status.code(), Some(1));
+  // `--name=value`, as ripgrep takes it.
+  assert_eq!(
+    lines(&t.run(&["--regexp=foo.bar", "--max-count=1", "a.txt"])),
+    ["foo.bar"]
+  );
+  assert_eq!(t.run(&["--color=never", "foo", "a.txt"]).status.code(), Some(0));
+  assert_eq!(t.run(&["--hidden=yes", "foo", "a.txt"]).status.code(), Some(2));
   assert_eq!(t.run(&["zzz"]).status.code(), Some(1));
   assert_eq!(t.run(&["x", "missing.txt"]).status.code(), Some(2));
   assert_eq!(t.run(&["(unclosed"]).status.code(), Some(2));
