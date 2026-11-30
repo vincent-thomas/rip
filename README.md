@@ -25,7 +25,12 @@ ripgrep does.
   operation and blocks on a cold directory. A worker that waits on the disk
   hands opened directories to lister threads. They start only when needed.
 - **Large files in parallel.** A file of 8 MiB or more is split into 1 MiB
-  ranges that all workers search. Output is written in file order.
+  ranges that all workers search. Output is written in file order. Each
+  range read starts at a 64-byte boundary: on AMD CPUs, the kernel copies
+  from the page cache several times slower when the file offset and the
+  buffer are at different offsets within a cache line. While the data comes
+  from the page cache, a worker keeps one range in flight, so the range is
+  still in its L2 cache when it is searched.
 - **Streaming reads.** Other files go through one reused 256 KiB buffer per
   operation. A file larger than the buffer streams through it.
 - **mimalloc.** Work items are allocated on one thread and freed on another.
@@ -41,12 +46,24 @@ alternating runs (`scripts/bench.py`), lio `1c4f46c`, ripgrep 14.1.0.
 | --- | --- | --- | --- |
 | Tree, warm cache (4 patterns) | 246 to 864 ms | 240 to 722 ms | 1.02x to 1.20x |
 | Tree, warm cache, `--files` | 145 ms | 95 ms | 1.53x |
-| One 1.15 GB file, warm | 121 to 1659 ms | 68 to 358 ms | 1.8x to 4.6x |
+| One 1.15 GB file, warm (4 patterns) | 174 to 739 ms | 71 to 431 ms | 1.7x to 5.8x |
 
 On a warm tree, rip uses 13% to 26% less CPU time than ripgrep, and its
 wall time is from 2% to 20% shorter. With `--files`, it uses less than half
 the CPU time. Results change by a few percent between runs and between
 machine restarts.
+
+The big-file patterns are `-c PM_RESUME`, `-c the`, `-c -i error` and
+`-n 'struct\s\w+'` (15 alternating runs each). The same file and patterns,
+warm, on a [Vers](https://vers.sh) VM with an AMD EPYC 7443 (4 vCPUs on 2
+cores, 10 runs each):
+
+| Pattern | ripgrep | rip | Speedup |
+| --- | --- | --- | --- |
+| `-c PM_RESUME` | 132 ms | 45 ms | 2.9x |
+| `-c the` | 223 ms | 55 ms | 4.0x |
+| `-c -i error` | 223 ms | 69 ms | 3.2x |
+| `-n 'struct\s\w+'` | 680 ms | 370 ms | 1.8x |
 
 ### Cold cache
 
@@ -71,6 +88,8 @@ rip keeps 40 to 115 reads in flight on a cold search, against 3 to 5 for
 ripgrep. On the big file, rip reads at a median of 1.36 GB/s against
 0.40 GB/s for ripgrep, in about 1,230 read requests against 4,400, with
 about 9 in flight against 2: each thread searches its own 1 MiB ranges.
+The big-file changes since (one range in flight while cached, aligned
+reads) did not change the cold time: 0.999x and 0.95x, 8 copies each.
 
 Where the limits are:
 
