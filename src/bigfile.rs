@@ -21,8 +21,12 @@ use crate::{
 /// Files at least this large are searched in ranges, on several threads.
 pub(crate) const BIG_FILE: u64 = 8 << 20;
 
-/// Size of one range of a big file.
-pub(crate) const RANGE: u64 = 1 << 20;
+/// Size of one range of a big file. A thread keeps up to `MAX_RANGES` in
+/// flight, and each is searched right after the kernel copies it in: these
+/// must fit in the core's L2 cache (often 1 to 2 MiB), or the search reads
+/// them back from L3. (Measured, 2 MiB L2: 1 MiB ranges were up to 1.13x
+/// slower than 256 KiB ones on a warm 1.15 GB file.)
+pub(crate) const RANGE: u64 = 256 << 10;
 
 /// Extra room in a range buffer for the end of the range's last line.
 pub(crate) const RANGE_SLACK: usize = 64 * 1024;
