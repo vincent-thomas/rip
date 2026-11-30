@@ -6,6 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::wasi::ffi::OsStrExt;
 use std::{
   ffi::{CString, OsStr},
+  path::Path,
   sync::Arc,
 };
 
@@ -93,19 +94,28 @@ pub(crate) fn children(
       FileType::File => false,
       _ => continue,
     };
-    // As in ripgrep: ignore rules first, then file types. A whitelist
-    // rule or a selected type wins over the hidden-file rule.
-    let mut whitelisted = match ignore_match(ign.as_ref(), &child, is_dir) {
-      Some(true) => continue,
-      w => w == Some(false),
-    };
-    match cfg.types.matched(OsStr::from_bytes(n), is_dir) {
-      Match::Ignore(_) => continue,
-      Match::Whitelist(_) => whitelisted = true,
-      Match::None => {}
-    }
-    if !whitelisted && !cfg.hidden && n.first() == Some(&b'.') {
-      continue;
+    // As in ripgrep: a glob wins over everything else.
+    let globbed =
+      match cfg.globs.matched(Path::new(OsStr::from_bytes(&child)), is_dir) {
+        Match::Ignore(_) => continue,
+        Match::Whitelist(_) => true,
+        Match::None => false,
+      };
+    if !globbed {
+      // Then ignore rules, then file types. A whitelist rule or a selected
+      // type wins over the hidden-file rule.
+      let mut whitelisted = match ignore_match(ign.as_ref(), &child, is_dir) {
+        Some(true) => continue,
+        w => w == Some(false),
+      };
+      match cfg.types.matched(OsStr::from_bytes(n), is_dir) {
+        Match::Ignore(_) => continue,
+        Match::Whitelist(_) => whitelisted = true,
+        Match::None => {}
+      }
+      if !whitelisted && !cfg.hidden && n.first() == Some(&b'.') {
+        continue;
+      }
     }
     let Ok(cname) = CString::new(n) else { continue };
     out.push(if is_dir {
