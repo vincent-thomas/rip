@@ -13,8 +13,8 @@ use lio::api::{self, resource::Resource};
 use crate::{
   cli::{Config, Mode},
   output::{
-    LINE_NO_COLOR, MATCH_COLOR, OUT_FLUSH, PATH_COLOR, RESET, colored, finish,
-    flush, itoa, write_line, write_line_body,
+    LINE_NO_COLOR, MATCH_COLOR, PATH_COLOR, RESET, colored, finish, flush,
+    itoa, write_line, write_line_body,
   },
   search::{SearchState, binary_cut, scan, strip_bom},
   walk::Work,
@@ -32,6 +32,10 @@ pub(crate) const RANGE_SLACK: usize = 64 * 1024;
 
 /// Ranges one worker keeps in flight (their buffers are large).
 pub(crate) const MAX_RANGES: usize = 4;
+
+/// Flush threshold for streaming big-file output (reduces `write` syscalls
+/// when a single big file emits tens of megabytes).
+const BIG_FLUSH: usize = 256 * 1024;
 
 /// Ordered writer state for a [`BigFile`]. Protected by a mutex so ranges are
 /// always formatted and flushed to stdout in strict file order while other
@@ -160,7 +164,7 @@ fn append_range_output(
   }
   if !cfg.line_numbers {
     w.out.extend_from_slice(&r.lines);
-    if big.can_stream_flush && w.out.len() >= OUT_FLUSH {
+    if big.can_stream_flush && w.out.len() >= BIG_FLUSH {
       flush(&mut w.out);
     }
     return;
@@ -202,7 +206,7 @@ fn append_range_output(
       start = end;
     }
   }
-  if big.can_stream_flush && w.out.len() >= OUT_FLUSH {
+  if big.can_stream_flush && w.out.len() >= BIG_FLUSH {
     flush(&mut w.out);
   }
 }
@@ -256,7 +260,7 @@ impl WorkerThread<'_> {
     id: usize,
     stat: io::Result<api::FileStat>,
   ) {
-    let Some(Slot::File { path, fd: Some(fd), held, explicit, .. }) =
+    let Some(Slot::File { dir, name, fd: Some(fd), held, explicit, .. }) =
       &mut self.slots[id]
     else {
       unreachable!("file stat for an unopened file slot");
@@ -269,7 +273,10 @@ impl WorkerThread<'_> {
     };
     // Split the file into ranges that any worker can take.
     let n = size.div_ceil(RANGE) as usize;
-    let file_path = std::mem::take(path);
+    let mut file_path =
+      Vec::with_capacity(dir.prefix.len() + name.as_bytes().len());
+    file_path.extend_from_slice(&dir.prefix);
+    file_path.extend_from_slice(name.as_bytes());
     let cfg = &self.shared.cfg;
     let mut path_prefix = Vec::new();
     if cfg.line_numbers && !cfg.heading && cfg.with_filename {
@@ -294,7 +301,7 @@ impl WorkerThread<'_> {
         headed: false,
         stopped: false,
         out: Vec::with_capacity(if cfg.mode == Mode::Lines {
-          2 * OUT_FLUSH
+          2 * BIG_FLUSH
         } else {
           0
         }),
@@ -353,6 +360,19 @@ impl WorkerThread<'_> {
       region = rest;
     }
 
+    let r = self.search_range_region(&big, base + from as u64, region);
+    if data.capacity() <= POOL_MAX_CAP {
+      self.range_pool.push(data);
+    }
+    self.range_done(&big, idx, r);
+  }
+
+  fn search_range_region(
+    &mut self,
+    big: &BigFile,
+    region_off: u64,
+    mut region: &[u8],
+  ) -> RangeResult {
     let cfg = &self.shared.cfg;
     let mut r = RangeResult::default();
     if !cfg.text
@@ -360,7 +380,6 @@ impl WorkerThread<'_> {
       && let Some(z) = memchr::memchr(0, region)
     {
       // Binary: search only the lines before the NUL byte.
-      let region_off = base + from as u64;
       r.binary_at = Some(region_off + z as u64);
       let cut = binary_cut(region, region_off, z);
       if big.explicit {
@@ -405,10 +424,7 @@ impl WorkerThread<'_> {
     }
     r.count = st.count;
     r.newlines = st.line_no;
-    if data.capacity() <= POOL_MAX_CAP {
-      self.range_pool.push(data);
-    }
-    self.range_done(&big, idx, r);
+    r
   }
 
   /// Stores the result of range `idx` and drains any contiguous completed

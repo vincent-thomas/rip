@@ -33,10 +33,58 @@ pub(crate) struct DirWork {
   pub(crate) meta: DirMeta,
 }
 
+/// Shared directory descriptor and display prefix for all files in a directory.
+/// Avoids allocating a full `path: Vec<u8>` per file during the walk.
+pub(crate) struct DirHandle {
+  pub(crate) fd: Resource,
+  /// Display prefix ending with `/` (or empty for implicit `.` / explicit files).
+  pub(crate) prefix: Box<[u8]>,
+}
+
+/// Filename bytes stored inline for names up to 31 bytes (avoiding a heap
+/// allocation for nearly all files).
+pub(crate) enum SmallName {
+  Inline([u8; 31], u8),
+  Heap(Box<[u8]>),
+}
+
+impl SmallName {
+  #[inline]
+  pub(crate) fn from_bytes(b: &[u8]) -> Self {
+    if b.len() <= 31 {
+      let mut buf = [0u8; 31];
+      buf[..b.len()].copy_from_slice(b);
+      Self::Inline(buf, b.len() as u8)
+    } else {
+      Self::Heap(b.into())
+    }
+  }
+
+  #[inline]
+  pub(crate) fn as_bytes(&self) -> &[u8] {
+    match self {
+      Self::Inline(buf, len) => &buf[..*len as usize],
+      Self::Heap(b) => b,
+    }
+  }
+}
+
+/// Formats `dir.prefix + name` into `buf` and returns the slice.
+#[inline]
+pub(crate) fn format_file_path<'a>(
+  dir: &DirHandle,
+  name: &SmallName,
+  buf: &'a mut Vec<u8>,
+) -> &'a [u8] {
+  buf.clear();
+  buf.extend_from_slice(&dir.prefix);
+  buf.extend_from_slice(name.as_bytes());
+  buf
+}
+
 pub(crate) struct FileWork {
-  pub(crate) parent: Resource,
+  pub(crate) dir: Arc<DirHandle>,
   pub(crate) name: CString,
-  pub(crate) path: Vec<u8>,
   /// Named on the command line (binary files are handled differently).
   pub(crate) explicit: bool,
 }
@@ -118,6 +166,8 @@ pub(crate) fn children(
   let prefix_len = path_buf.len();
   let fast_skip_hidden =
     !cfg.hidden && !cfg.has_globs && !cfg.has_types && ign.is_none();
+  // Lazily allocated once if this directory actually queues any files.
+  let mut dir_handle: Option<Arc<DirHandle>> = None;
 
   dir_entries.for_each(|n, ft| {
     // Fast skip for hidden entries when no rule could whitelist them.
@@ -184,19 +234,22 @@ pub(crate) fn children(
       return;
     }
     let Ok(cname) = CString::new(n) else { return };
-    out.push(if is_dir {
-      Work::Dir(DirWork {
+    if is_dir {
+      out.push(Work::Dir(DirWork {
         parent: fd.clone(),
         name: cname,
         meta: DirMeta { path: path_buf.clone(), ign: ign.clone(), in_git },
-      })
+      }));
     } else {
-      Work::File(FileWork {
-        parent: fd.clone(),
-        name: cname,
-        path: path_buf.clone(),
-        explicit: false,
-      })
-    });
+      let dir = dir_handle
+        .get_or_insert_with(|| {
+          Arc::new(DirHandle {
+            fd: fd.clone(),
+            prefix: path_buf[..prefix_len].into(),
+          })
+        })
+        .clone();
+      out.push(Work::File(FileWork { dir, name: cname, explicit: false }));
+    }
   });
 }
