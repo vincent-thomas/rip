@@ -1,0 +1,5 @@
+# Enable WebAssembly SIMD128 for WASI 0.3 builds (`memchr`, case-insensitive
+# literal scanning, and newline counting). Supported by wasmtime and all modern
+# WebAssembly runtimes.
+[target.wasm32-wasip3]
+rustflags = ["-C", "target-feature=+simd128"]
