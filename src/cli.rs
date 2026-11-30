@@ -41,8 +41,6 @@ pub(crate) struct Config {
   pub(crate) invert: bool,
   /// Show each match on its own line, not the whole line (`-o`).
   pub(crate) only_matching: bool,
-  /// Stop searching a file after this many matching lines (`-m`).
-  pub(crate) max_count: Option<u64>,
   pub(crate) line_numbers: bool,
   /// Show each file's path once, above its matches (as ripgrep on a
   /// terminal).
@@ -87,7 +85,6 @@ options:
       --no-heading         show the path on each line
       --color WHEN         color output: always, never or auto (default)
   -c, --count              show the count of matching lines per file
-  -m, --max-count N        stop searching a file after N matching lines
   -l, --files-with-matches show only the paths of files that match
   -H, --with-filename      show the file path for each match
   -I, --no-filename        do not show file paths
@@ -122,7 +119,6 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
   let mut mode = Mode::Lines;
   let mut invert = false;
   let mut only_matching = false;
-  let mut max_count: Option<u64> = None;
   let mut with_filename: Option<bool> = None;
   let (mut hidden, mut no_ignore, mut text) = (false, false, false);
   let mut threads = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -178,13 +174,6 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
         }
       }
       b"--count" => mode = Mode::Count,
-      b"--max-count" => {
-        max_count = Some(
-          String::from_utf8_lossy(&take(&mut i, "--max-count")?)
-            .parse()
-            .map_err(|_| "--max-count needs a number".to_string())?,
-        )
-      }
       b"--files-with-matches" => mode = Mode::Files,
       b"--with-filename" => with_filename = Some(true),
       b"--no-filename" => with_filename = Some(false),
@@ -253,7 +242,7 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
               no_ignore = true;
             }
             b'h' => return Err(HELP.to_string()),
-            b'e' | b'j' | b't' | b'T' | b'g' | b'm' => {
+            b'e' | b'j' | b't' | b'T' | b'g' => {
               let flag = short[j];
               let rest = &short[j + 1..];
               let val = if rest.is_empty() {
@@ -269,12 +258,6 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
                 types.negate(&String::from_utf8_lossy(&val));
               } else if flag == b'g' {
                 globs.push(String::from_utf8_lossy(&val).into());
-              } else if flag == b'm' {
-                max_count = Some(
-                  String::from_utf8_lossy(&val)
-                    .parse()
-                    .map_err(|_| "-m needs a number".to_string())?,
-                );
               } else {
                 threads = String::from_utf8_lossy(&val)
                   .parse()
@@ -347,7 +330,6 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
     invert,
     // As ripgrep: with -v, whole lines are shown.
     only_matching: only_matching && !invert,
-    max_count,
     // As ripgrep: line numbers, headings and colors on a terminal.
     line_numbers: line_numbers.unwrap_or(tty),
     heading: heading.unwrap_or(tty) && with_filename && mode == Mode::Lines,
@@ -375,7 +357,6 @@ impl Config {
       mode,
       invert: false,
       only_matching: false,
-      max_count: None,
       line_numbers: true,
       heading: false,
       color: false,
