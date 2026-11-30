@@ -20,7 +20,7 @@ ripgrep does.
 - **Adaptive depth.** While data comes from the page cache, a worker keeps
   about 16 operations in flight, so work stays spread across threads. When
   waits get long (the disk), it raises that to 256 to keep the disk queue
-  full. ripgrep keeps about 2 reads in flight on a cold cache.
+  full. ripgrep keeps 3 to 5 reads in flight on a cold cache.
 - **Lister threads for cold directories.** `getdents64` has no io_uring
   operation and blocks on a cold directory. A worker that waits on the disk
   hands opened directories to lister threads. They start only when needed.
@@ -39,22 +39,44 @@ alternating runs (`scripts/bench.py`), lio `1c4f46c`, ripgrep 14.1.0.
 
 | Case | ripgrep | rip | Speedup |
 | --- | --- | --- | --- |
-| Tree, cold cache | 3.1 to 3.3 s | 1.11 to 1.22 s | about 2.7x |
 | Tree, warm cache (4 patterns) | 246 to 864 ms | 240 to 722 ms | 1.02x to 1.20x |
+| Tree, warm cache, `--files` | 145 ms | 95 ms | 1.53x |
 | One 1.15 GB file, warm | 121 to 1659 ms | 68 to 358 ms | 1.8x to 4.6x |
-| One 1.15 GB file, cold | 0.50 to 0.52 s | 0.31 to 0.34 s | about 1.6x |
 
 On a warm tree, rip uses 13% to 26% less CPU time than ripgrep, and its
-wall time is from 2% to 20% shorter. Results change by a few percent
-between runs and between machine restarts.
+wall time is from 2% to 20% shorter. With `--files`, it uses less than half
+the CPU time. Results change by a few percent between runs and between
+machine restarts.
+
+### Cold cache
+
+On the VM above, the host caches the disk, and the VM cannot clear that
+cache. So cold numbers come from [Vers](https://vers.sh) VMs instead: each
+run starts from a restored copy of a VM whose page cache was empty, so the
+data comes from storage. 4 vCPUs, Linux 6.12 source tree (86k files,
+1.6 GB), ripgrep 14.1.0.
+
+Disk speed differs a lot between copies, so each copy runs both tools, each
+on a different part of the tree. The parts and the order rotate over the
+copies, and a least-squares fit (copy + part + tool) gives the speedup.
+
+| Case | Runs | rip speedup over ripgrep | 95% range |
+| --- | --- | --- | --- |
+| Search (`-uuu -a`, no match), 12 groups of directories | 48 | 1.41x | 1.27x to 1.58x |
+| `--files`, two halves of the tree | 32 | 1.28x | 1.08x to 1.52x |
+
+rip keeps 40 to 115 reads in flight on a cold search, against 3 to 5 for
+ripgrep.
 
 Where the limits are:
 
-- **Cold tree:** rip reads at about 2 GB/s (1.6 to 2.3 GB/s over runs),
-  against 0.8 GB/s for ripgrep, and sends the disk about half as many read
-  requests (64k against 137k). This VM's disk reads one large file at 2 to
-  3 GB/s, but that speed changes from day to day, and the host may cache
-  data the VM cannot clear, so it is no firm ceiling.
+- **Cold tree:** the Vers storage gets faster only up to about 16 reads in
+  flight (random 4 KiB reads: 270 per second at 1 in flight, 1,800 at 16).
+  rip passes that point, so more reads in flight do not help there. On
+  `--files`, most time goes to listing directories (`getdents64`, which has
+  no io_uring operation), and more lister threads did not make it faster.
+  A local NVMe disk keeps getting faster with more reads in flight, so rip
+  may gain more there. That is not measured yet.
 - **Warm tree:** most time goes to work both tools must do: the kernel copies
   file data (about 28%), path lookups, and the pattern scan. io_uring removes
   syscall overhead, but that is a small part. A large gain here would need an
