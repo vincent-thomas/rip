@@ -17,7 +17,7 @@ use regex::bytes::Regex;
 
 use crate::{
   bigfile::{BigFile, MAX_RANGES, RANGE, RANGE_SLACK, RangeResult},
-  output::{OUT_FLUSH, finish, flush},
+  output::{OUT_FLUSH, PATH_COLOR, colored, finish, flush},
   sched::{Shared, THREADS},
   search::{SearchState, search_lines},
   walk::{DirWork, Work, children},
@@ -187,6 +187,15 @@ impl WorkerThread<'_> {
         )
         .with_lio(&self.lio)
         .when_done(move |r| q.borrow_mut().push(Ev::DirOpen(id, r)));
+      }
+      Work::File(f) if self.shared.cfg.list_files => {
+        colored(&self.shared.cfg, PATH_COLOR, &f.path, &mut self.out);
+        self.out.push(b'\n');
+        self.shared.matched.store(true, Ordering::Relaxed);
+        self.shared.finish_item();
+        if self.out.len() >= OUT_FLUSH {
+          flush(&mut self.out);
+        }
       }
       Work::File(f) => {
         self.shared.searched.store(true, Ordering::Relaxed);

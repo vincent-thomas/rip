@@ -43,6 +43,9 @@ pub(crate) struct Config {
   pub(crate) only_matching: bool,
   /// Stop searching a file after this many matching lines (`-m`).
   pub(crate) max_count: Option<u64>,
+  /// List the files that would be searched, and search nothing
+  /// (`--files`).
+  pub(crate) list_files: bool,
   pub(crate) line_numbers: bool,
   /// Show each file's path once, above its matches (as ripgrep on a
   /// terminal).
@@ -70,6 +73,7 @@ pub(crate) const HELP: &str = "help";
 pub(crate) const USAGE: &str = "\
 usage: lrg [OPTIONS] PATTERN [PATH ...]
        lrg [OPTIONS] -e PATTERN ... [PATH ...]
+       lrg [OPTIONS] --files [PATH ...]
 
 options:
   -e, --regexp PATTERN     a pattern to search for (repeatable)
@@ -89,6 +93,8 @@ options:
   -c, --count              show the count of matching lines per file
   -m, --max-count N        stop searching a file after N matching lines
   -l, --files-with-matches show only the paths of files that match
+      --files              show the files that would be searched, and
+                           search nothing
   -H, --with-filename      show the file path for each match
   -I, --no-filename        do not show file paths
   -., --hidden             search hidden files and directories
@@ -123,6 +129,7 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
   let mut invert = false;
   let mut only_matching = false;
   let mut max_count: Option<u64> = None;
+  let mut list_files = false;
   let mut with_filename: Option<bool> = None;
   let (mut hidden, mut no_ignore, mut text) = (false, false, false);
   let mut threads = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -186,6 +193,7 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
         )
       }
       b"--files-with-matches" => mode = Mode::Files,
+      b"--files" => list_files = true,
       b"--with-filename" => with_filename = Some(true),
       b"--no-filename" => with_filename = Some(false),
       b"--hidden" => hidden = true,
@@ -306,6 +314,10 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
   }
   let globs = ob.build().map_err(|e| e.to_string())?;
 
+  // With --files, every argument is a path.
+  if list_files {
+    patterns = vec![String::new()];
+  }
   if patterns.is_empty() {
     if positional.is_empty() {
       return Err(String::new());
@@ -348,6 +360,7 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
     // As ripgrep: with -v, whole lines are shown.
     only_matching: only_matching && !invert,
     max_count,
+    list_files,
     // As ripgrep: line numbers, headings and colors on a terminal.
     line_numbers: line_numbers.unwrap_or(tty),
     heading: heading.unwrap_or(tty) && with_filename && mode == Mode::Lines,
@@ -376,6 +389,7 @@ impl Config {
       invert: false,
       only_matching: false,
       max_count: None,
+      list_files: false,
       line_numbers: true,
       heading: false,
       color: false,

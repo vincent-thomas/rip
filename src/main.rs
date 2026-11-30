@@ -91,7 +91,8 @@ fn main() -> ExitCode {
   let mut pending = 0;
   let mut early_error = false;
   // No path means the current directory, shown without a "./" prefix.
-  let implicit = roots.is_empty();
+  // As ripgrep, `--files` lists nothing without an error.
+  let implicit = roots.is_empty() && !cfg.list_files;
   let roots: Vec<(Vec<u8>, Vec<u8>)> = if roots.is_empty() {
     vec![(b".".to_vec(), Vec::new())]
   } else {
