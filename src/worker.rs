@@ -460,12 +460,21 @@ impl WorkerThread<'_> {
     self.release(id);
   }
 
+  /// Ranges of big files to keep in flight. While the thread waits on the
+  /// disk, several keep it busy. From the page cache, a read completes
+  /// during its submit: several in flight would all be copied in before the
+  /// first is searched, more data than a core's L2 cache holds, and the
+  /// search would read it back from L3.
+  fn max_ranges(&self) -> usize {
+    if self.depth > self.shared.cfg.depth { MAX_RANGES } else { 1 }
+  }
+
   pub(crate) fn run(&mut self) {
     let mut events = Vec::new();
     loop {
       while self.inflight < self.depth {
         match self.shared.find_work(&self.local) {
-          Some(w @ Work::Range(..)) if self.ranges >= MAX_RANGES => {
+          Some(w @ Work::Range(..)) if self.ranges >= self.max_ranges() => {
             // Enough large buffers in flight: leave it for another thread.
             self.local.push(w);
             self.shared.park.wake();
