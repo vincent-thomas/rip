@@ -224,6 +224,25 @@ fn globs() {
 }
 
 #[test]
+fn list_files() {
+  let t = Tree::new();
+  t.dir(".git")
+    .file(".gitignore", "ign.rs\n")
+    .file("src/a.rs", "x\n")
+    .file("src/b.py", "x\n")
+    .file("ign.rs", "x\n")
+    .file(".hidden.rs", "x\n");
+  let out = t.run(&["--files"]);
+  assert_eq!(out.status.code(), Some(0));
+  assert_eq!(lines(&out), ["src/a.rs", "src/b.py"]);
+  // Every argument is a path, and filters apply.
+  assert_eq!(lines(&t.run(&["--files", "-t", "py", "src"])), ["src/b.py"]);
+  assert_eq!(lines(&t.run(&["--files", "src/a.rs"])), ["src/a.rs"]);
+  assert_eq!(t.run(&["--files", "-g", "*.zz"]).status.code(), Some(1));
+  assert_eq!(t.run(&["--files", "missing"]).status.code(), Some(2));
+}
+
+#[test]
 fn nothing_searched_is_an_error() {
   // As ripgrep: with no path given, a search that opens no file exits 2.
   let t = Tree::new();
