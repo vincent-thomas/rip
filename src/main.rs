@@ -61,7 +61,7 @@ use crate::{
   rules::parent_in_git,
   sched::{CachePadded, Parker, Shared, THREADS},
   walk::{DirMeta, DirWork, FileWork, Work},
-  worker::{DEPTH_GROWTH, WorkerThread},
+  worker::{WorkerThread, max_depth},
 };
 
 // Work items are allocated by one thread and often freed by another. glibc's
@@ -182,7 +182,7 @@ fn main() -> ExitCode {
 
   let run_worker = |worker_id: usize, local: Worker<Work>| {
     let depth = shared.cfg.depth;
-    let lio = new_lio(depth * DEPTH_GROWTH * 2);
+    let lio = new_lio(max_depth(depth) * 2);
     let mut t = WorkerThread {
       shared: &shared,
       worker_id,
@@ -227,11 +227,12 @@ fn main() -> ExitCode {
         shared.main_park.park(Duration::from_millis(50));
       }
       if shared.want_listers.load(Ordering::Acquire) {
-        for _ in 0..listers {
+        for id in 0..listers {
           let shared = &shared;
           s.spawn(move || {
             let mut t = Lister {
               shared,
+              id,
               lio: new_lio(4),
               rdbuf: None,
               names: Vec::new(),

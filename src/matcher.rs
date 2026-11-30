@@ -14,7 +14,7 @@ use regex_syntax::{
   ParserBuilder,
   hir::{
     Class, ClassBytes, ClassBytesRange, ClassUnicode, ClassUnicodeRange, Hir,
-    HirKind,
+    HirKind, Look,
   },
 };
 
@@ -27,25 +27,36 @@ pub(crate) enum Matcher {
   AsciiIcase(AsciiIcaseFinder),
   /// Non-empty ASCII case-insensitive literal containing `k` or `s` (which
   /// also fold to U+212A / U+017F in Unicode). Uses the SIMD ASCII finder
-  /// when the buffer is pure ASCII and falls back to `re` otherwise.
-  AsciiIcaseUnicode { icase: AsciiIcaseFinder, re: Regex },
+  /// whenever the buffer lacks those UTF-8 sequences, and falls back to `re`.
+  AsciiIcaseUnicode {
+    icase: AsciiIcaseFinder,
+    re: Regex,
+    has_s: bool,
+    has_k: bool,
+  },
+  /// Non-empty exact literal followed by simple deterministic character-class
+  /// steps (e.g. `struct\s\w+`, `fn \w+`). Searches with `memmem` and checks
+  /// ASCII classes inline, falling back to `re` on non-ASCII bytes.
+  LiteralPrefix(Box<LiteralPrefixMatcher>),
   /// General regex with newlines stripped from its HIR so matches never cross
-  /// a line break.
-  Regex { re: Regex, can_match_empty: bool },
+  /// a line break, plus an optional ASCII-intersected regex for pure-ASCII
+  /// buffers.
+  Regex { re: Regex, ascii_re: Option<Regex>, can_match_empty: bool },
 }
 
-/// A [`Matcher`] resolved for a specific buffer (deciding once per buffer
-/// whether `AsciiIcaseUnicode` can use the SIMD ASCII fast path).
+/// A [`Matcher`] resolved for a specific buffer.
 #[derive(Clone, Copy)]
 pub(crate) enum BufMatcher<'a> {
   Literal { finder: &'a memchr::memmem::Finder<'static>, len: usize },
   AsciiIcase(&'a AsciiIcaseFinder),
-  Regex { re: &'a Regex, can_match_empty: bool },
+  LiteralPrefix(&'a LiteralPrefixMatcher),
+  Regex { re: &'a Regex, can_match_empty: bool, use_ascii: bool },
 }
 
 /// Per-thread mutable scratch state for a [`Matcher`].
 pub(crate) struct MatcherState {
   cache: Option<Cache>,
+  ascii_cache: Option<Cache>,
 }
 
 impl Matcher {
@@ -66,39 +77,68 @@ impl Matcher {
       return Ok(Self::Literal { finder, len });
     }
     let icase_info = extract_ascii_icase(&hir);
-    if let Some((lower, mask, false)) = icase_info {
+    if let Some((lower, mask, false, false)) = icase_info {
       return Ok(Self::AsciiIcase(AsciiIcaseFinder::new(lower, mask)));
     }
 
     let can_match_empty = hir.properties().minimum_len() == Some(0);
-    let re = meta::Builder::new()
-      .configure(
-        meta::Config::new()
-          .utf8_empty(false)
-          .nfa_size_limit(Some(100 << 20))
-          .hybrid_cache_capacity(1000 << 20),
-      )
-      .build_from_hir(&hir)
-      .map_err(|e| e.to_string())?;
+    let build_meta = |h: &Hir| -> Result<Regex, String> {
+      meta::Builder::new()
+        .configure(
+          meta::Config::new()
+            .utf8_empty(false)
+            .nfa_size_limit(Some(100 << 20))
+            .hybrid_cache_capacity(1000 << 20),
+        )
+        .build_from_hir(h)
+        .map_err(|e| e.to_string())
+    };
+    let re = build_meta(&hir)?;
 
-    if let Some((lower, mask, true)) = icase_info {
+    if let Some((lower, mask, has_s, has_k)) = icase_info {
       return Ok(Self::AsciiIcaseUnicode {
         icase: AsciiIcaseFinder::new(lower, mask),
         re,
+        has_s,
+        has_k,
       });
     }
-    Ok(Self::Regex { re, can_match_empty })
+    if let Some((prefix, steps)) = extract_literal_prefix(&hir) {
+      let prefix_len = prefix.len();
+      let finder = memchr::memmem::Finder::new(&prefix).into_owned();
+      return Ok(Self::LiteralPrefix(Box::new(LiteralPrefixMatcher {
+        finder,
+        prefix_len,
+        steps,
+        re,
+      })));
+    }
+
+    let ascii_re = if has_unicode_features(&hir) {
+      let ascii_hir = intersect_ascii(&hir);
+      build_meta(&ascii_hir).ok()
+    } else {
+      None
+    };
+    Ok(Self::Regex { re, ascii_re, can_match_empty })
   }
 
   /// Creates the per-thread state used when searching with this matcher.
   pub(crate) fn create_state(&self) -> MatcherState {
     match self {
       Self::Literal { .. } | Self::AsciiIcase(_) => {
-        MatcherState { cache: None }
+        MatcherState { cache: None, ascii_cache: None }
       }
-      Self::AsciiIcaseUnicode { re, .. } | Self::Regex { re, .. } => {
-        MatcherState { cache: Some(re.create_cache()) }
+      Self::AsciiIcaseUnicode { re, .. } => {
+        MatcherState { cache: Some(re.create_cache()), ascii_cache: None }
       }
+      Self::LiteralPrefix(lp) => {
+        MatcherState { cache: Some(lp.re.create_cache()), ascii_cache: None }
+      }
+      Self::Regex { re, ascii_re, .. } => MatcherState {
+        cache: Some(re.create_cache()),
+        ascii_cache: ascii_re.as_ref().map(Regex::create_cache),
+      },
     }
   }
 
@@ -110,15 +150,34 @@ impl Matcher {
         BufMatcher::Literal { finder, len: *len }
       }
       Self::AsciiIcase(icase) => BufMatcher::AsciiIcase(icase),
-      Self::AsciiIcaseUnicode { icase, re } => {
-        if buf.is_ascii() {
+      Self::AsciiIcaseUnicode { icase, re, has_s, has_k } => {
+        // U+017F (long s) = \xc5\xbf, U+212A (Kelvin) = \xe2\x84\xaa.
+        let needs_unicode = (*has_s
+          && memchr::memmem::find(buf, b"\xc5\xbf").is_some())
+          || (*has_k && memchr::memmem::find(buf, b"\xe2\x84\xaa").is_some());
+        if !needs_unicode {
           BufMatcher::AsciiIcase(icase)
         } else {
-          BufMatcher::Regex { re, can_match_empty: false }
+          BufMatcher::Regex { re, can_match_empty: false, use_ascii: false }
         }
       }
-      Self::Regex { re, can_match_empty } => {
-        BufMatcher::Regex { re, can_match_empty: *can_match_empty }
+      Self::LiteralPrefix(lp) => BufMatcher::LiteralPrefix(lp),
+      Self::Regex { re, ascii_re, can_match_empty } => {
+        if let Some(are) = ascii_re
+          && buf.is_ascii()
+        {
+          BufMatcher::Regex {
+            re: are,
+            can_match_empty: *can_match_empty,
+            use_ascii: true,
+          }
+        } else {
+          BufMatcher::Regex {
+            re,
+            can_match_empty: *can_match_empty,
+            use_ascii: false,
+          }
+        }
       }
     }
   }
@@ -140,7 +199,9 @@ impl BufMatcher<'_> {
   #[inline]
   pub(crate) fn can_match_empty(&self) -> bool {
     match self {
-      Self::Literal { .. } | Self::AsciiIcase(_) => false,
+      Self::Literal { .. } | Self::AsciiIcase(_) | Self::LiteralPrefix(_) => {
+        false
+      }
       Self::Regex { can_match_empty, .. } => *can_match_empty,
     }
   }
@@ -152,8 +213,9 @@ impl BufMatcher<'_> {
     match self {
       Self::Literal { finder, .. } => finder.find(buf).is_some(),
       Self::AsciiIcase(f) => f.find(buf).is_some(),
-      Self::Regex { re, .. } => {
-        let cache = st.cache.as_mut().expect("regex matcher state");
+      Self::LiteralPrefix(lp) => lp.find_at(st, buf, 0).is_some(),
+      Self::Regex { re, use_ascii, .. } => {
+        let cache = select_cache(st, *use_ascii);
         re.is_match_with(cache, &Input::new(buf))
       }
     }
@@ -175,8 +237,9 @@ impl BufMatcher<'_> {
       Self::AsciiIcase(f) => {
         f.find(&buf[pos..]).map(|i| (pos + i, pos + i + f.len()))
       }
-      Self::Regex { re, .. } => {
-        let cache = st.cache.as_mut().expect("regex matcher state");
+      Self::LiteralPrefix(lp) => lp.find_at(st, buf, pos),
+      Self::Regex { re, use_ascii, .. } => {
+        let cache = select_cache(st, *use_ascii);
         let input = Input::new(buf).span(pos..buf.len());
         re.search_with(cache, &input).map(|m| (m.start(), m.end()))
       }
@@ -197,8 +260,9 @@ impl BufMatcher<'_> {
         finder.find(&buf[pos..]).map(|i| pos + i + *len)
       }
       Self::AsciiIcase(f) => f.find(&buf[pos..]).map(|i| pos + i + f.len()),
-      Self::Regex { re, .. } => {
-        let cache = st.cache.as_mut().expect("regex matcher state");
+      Self::LiteralPrefix(lp) => lp.find_at(st, buf, pos).map(|(_, end)| end),
+      Self::Regex { re, use_ascii, .. } => {
+        let cache = select_cache(st, *use_ascii);
         let input = Input::new(buf).span(pos..buf.len());
         re.search_half_with(cache, &input).map(|m| m.offset())
       }
@@ -230,8 +294,16 @@ impl BufMatcher<'_> {
           at = end;
         }
       }
-      Self::Regex { re, can_match_empty } => {
-        let cache = st.cache.as_mut().expect("regex matcher state");
+      Self::LiteralPrefix(lp) => {
+        let mut at = 0;
+        while at < line.len() {
+          let Some((s, e)) = lp.find_at(st, line, at) else { break };
+          f(s, e);
+          at = e;
+        }
+      }
+      Self::Regex { re, can_match_empty, use_ascii } => {
+        let cache = select_cache(st, *use_ascii);
         if !can_match_empty {
           let mut at = 0;
           while at < line.len() {
@@ -262,6 +334,104 @@ impl BufMatcher<'_> {
     let mut n = 0u64;
     self.find_all_in_line(st, line, |_, _| n += 1);
     n
+  }
+}
+
+#[inline]
+fn select_cache(st: &mut MatcherState, use_ascii: bool) -> &mut Cache {
+  if use_ascii {
+    st.ascii_cache.as_mut().expect("ascii regex matcher state")
+  } else {
+    st.cache.as_mut().expect("regex matcher state")
+  }
+}
+
+#[derive(Clone, Copy)]
+struct AsciiStep {
+  /// Bitmask for ASCII bytes `0..128`.
+  ascii: u128,
+  /// Minimum occurrences (`0` or `1`).
+  min: u8,
+  /// Whether `+` / `*` (unbounded greedy) vs single / `?`.
+  unbounded: bool,
+}
+
+enum Verify {
+  Match(usize),
+  NoMatch,
+  Fallback,
+}
+
+/// Fast matcher for `<literal> + <simple deterministic class steps>`.
+pub(crate) struct LiteralPrefixMatcher {
+  finder: memchr::memmem::Finder<'static>,
+  prefix_len: usize,
+  steps: Vec<AsciiStep>,
+  re: Regex,
+}
+
+impl LiteralPrefixMatcher {
+  #[inline]
+  fn verify_at(&self, buf: &[u8], cand: usize) -> Verify {
+    let len = buf.len();
+    let mut p = cand + self.prefix_len;
+    for step in &self.steps {
+      if step.unbounded {
+        let start_p = p;
+        while p < len {
+          let b = buf[p];
+          if b >= 0x80 {
+            return Verify::Fallback;
+          }
+          if (step.ascii & (1u128 << b)) == 0 {
+            break;
+          }
+          p += 1;
+        }
+        if p - start_p < step.min as usize {
+          return Verify::NoMatch;
+        }
+      } else if p < len {
+        let b = buf[p];
+        if b >= 0x80 {
+          return Verify::Fallback;
+        }
+        if (step.ascii & (1u128 << b)) != 0 {
+          p += 1;
+        } else if step.min > 0 {
+          return Verify::NoMatch;
+        }
+      } else if step.min > 0 {
+        return Verify::NoMatch;
+      }
+    }
+    Verify::Match(p)
+  }
+
+  #[inline]
+  fn find_at(
+    &self,
+    st: &mut MatcherState,
+    buf: &[u8],
+    mut pos: usize,
+  ) -> Option<(usize, usize)> {
+    while pos + self.prefix_len <= buf.len() {
+      let rel = self.finder.find(&buf[pos..])?;
+      let cand = pos + rel;
+      match self.verify_at(buf, cand) {
+        Verify::Match(end) => return Some((cand, end)),
+        Verify::NoMatch => pos = cand + 1,
+        Verify::Fallback => {
+          let cache = st.cache.as_mut().expect("regex matcher state");
+          let input = Input::new(buf).span(cand..buf.len());
+          return self
+            .re
+            .search_with(cache, &input)
+            .map(|m| (m.start(), m.end()));
+        }
+      }
+    }
+    None
   }
 }
 
@@ -314,14 +484,15 @@ fn extract_literal(hir: &Hir) -> Option<Vec<u8>> {
   }
 }
 
-/// Extracts `(lower, mask, has_unicode_fold)` if `hir` is a non-empty sequence
-/// of exact ASCII bytes and ASCII letter case-folding classes. `has_unicode_fold`
-/// is true when `k` (U+212A) or `s` (U+017F) appears in Unicode mode.
-fn extract_ascii_icase(hir: &Hir) -> Option<(Vec<u8>, Vec<u8>, bool)> {
+/// Extracts `(lower, mask, has_s, has_k)` if `hir` is a non-empty sequence of
+/// exact ASCII bytes and ASCII letter case-folding classes. `has_s` / `has_k`
+/// are set when `s` (U+017F) or `k` (U+212A) appear in Unicode mode.
+fn extract_ascii_icase(hir: &Hir) -> Option<(Vec<u8>, Vec<u8>, bool, bool)> {
   let mut lower = Vec::new();
   let mut mask = Vec::new();
   let mut has_alpha = false;
-  let mut has_unicode_fold = false;
+  let mut has_s = false;
+  let mut has_k = false;
   let mut push_piece = |h: &Hir| -> bool {
     match h.kind() {
       HirKind::Literal(lit) => {
@@ -354,13 +525,18 @@ fn extract_ascii_icase(hir: &Hir) -> Option<(Vec<u8>, Vec<u8>, bool)> {
         {
           let (a, b, c) =
             (ranges[0].start(), ranges[1].start(), ranges[2].start());
-          if (a == 'S' && b == 's' && c == '\u{017f}')
-            || (a == 'K' && b == 'k' && c == '\u{212a}')
-          {
-            lower.push(b as u8);
+          if a == 'S' && b == 's' && c == '\u{017f}' {
+            lower.push(b's');
             mask.push(0x20);
             has_alpha = true;
-            has_unicode_fold = true;
+            has_s = true;
+            return true;
+          }
+          if a == 'K' && b == 'k' && c == '\u{212a}' {
+            lower.push(b'k');
+            mask.push(0x20);
+            has_alpha = true;
+            has_k = true;
             return true;
           }
         }
@@ -404,7 +580,171 @@ fn extract_ascii_icase(hir: &Hir) -> Option<(Vec<u8>, Vec<u8>, bool)> {
   if lower.is_empty() || !has_alpha {
     return None;
   }
-  Some((lower, mask, has_unicode_fold))
+  Some((lower, mask, has_s, has_k))
+}
+
+/// Converts the ASCII subset of a character class into a 128-bit mask.
+fn class_ascii_mask(cls: &Class) -> u128 {
+  let mut mask = 0u128;
+  match cls {
+    Class::Unicode(u) => {
+      for r in u.ranges() {
+        let s = r.start() as u32;
+        if s >= 128 {
+          break;
+        }
+        let e = (r.end() as u32).min(127);
+        for b in s..=e {
+          mask |= 1u128 << b;
+        }
+      }
+    }
+    Class::Bytes(bs) => {
+      for r in bs.ranges() {
+        let s = r.start();
+        if s >= 128 {
+          break;
+        }
+        let e = r.end().min(127);
+        for b in s..=e {
+          mask |= 1u128 << b;
+        }
+      }
+    }
+  }
+  mask
+}
+
+/// Extracts `(prefix, steps)` when `hir` is `<literal> + <1..=4 deterministic
+/// class steps>` (such as `struct\s\w+`, `fn \w+`, `class\s+\w+`).
+fn extract_literal_prefix(hir: &Hir) -> Option<(Vec<u8>, Vec<AsciiStep>)> {
+  let HirKind::Concat(subs) = hir.kind() else { return None };
+  if subs.len() < 2 || subs.len() > 5 {
+    return None;
+  }
+  let HirKind::Literal(lit) = subs[0].kind() else { return None };
+  if lit.0.is_empty() || lit.0.contains(&b'\n') {
+    return None;
+  }
+  let mut steps = Vec::with_capacity(subs.len() - 1);
+  for sub in &subs[1..] {
+    let step = match sub.kind() {
+      HirKind::Class(cls) => {
+        AsciiStep { ascii: class_ascii_mask(cls), min: 1, unbounded: false }
+      }
+      HirKind::Repetition(rep) if rep.greedy => {
+        let HirKind::Class(cls) = rep.sub.kind() else { return None };
+        let ascii = class_ascii_mask(cls);
+        match (rep.min, rep.max) {
+          (1, None) => AsciiStep { ascii, min: 1, unbounded: true },
+          (0, None) => AsciiStep { ascii, min: 0, unbounded: true },
+          (0, Some(1)) => AsciiStep { ascii, min: 0, unbounded: false },
+          (1, Some(1)) => AsciiStep { ascii, min: 1, unbounded: false },
+          _ => return None,
+        }
+      }
+      _ => return None,
+    };
+    steps.push(step);
+  }
+  // Ensure greedy matching needs no backtracking: any non-final variable-length
+  // step must be disjoint from the next (required) step.
+  for i in 0..steps.len().saturating_sub(1) {
+    let variable = steps[i].unbounded || steps[i].min == 0;
+    if variable
+      && (steps[i + 1].min == 0 || (steps[i].ascii & steps[i + 1].ascii) != 0)
+    {
+      return None;
+    }
+  }
+  Some((lit.0.to_vec(), steps))
+}
+
+/// Whether `hir` contains any non-ASCII Unicode classes or Unicode word
+/// boundaries that simplify when searching pure-ASCII buffers.
+fn has_unicode_features(hir: &Hir) -> bool {
+  match hir.kind() {
+    HirKind::Empty | HirKind::Literal(_) => false,
+    HirKind::Class(Class::Bytes(_)) => false,
+    HirKind::Class(Class::Unicode(u)) => {
+      u.ranges().iter().any(|r| (r.end() as u32) >= 128)
+    }
+    HirKind::Look(look) => matches!(
+      look,
+      Look::WordUnicode
+        | Look::WordUnicodeNegate
+        | Look::WordStartUnicode
+        | Look::WordEndUnicode
+        | Look::WordStartHalfUnicode
+        | Look::WordEndHalfUnicode
+    ),
+    HirKind::Repetition(rep) => has_unicode_features(&rep.sub),
+    HirKind::Capture(cap) => has_unicode_features(&cap.sub),
+    HirKind::Concat(subs) | HirKind::Alternation(subs) => {
+      subs.iter().any(has_unicode_features)
+    }
+  }
+}
+
+/// Intersects `hir` with ASCII bytes (`0x00..=0x7F`), turning Unicode classes
+/// and word boundaries into 1-byte ASCII equivalents. Exact on pure-ASCII
+/// buffers.
+fn intersect_ascii(hir: &Hir) -> Hir {
+  match hir.kind() {
+    HirKind::Empty => Hir::empty(),
+    HirKind::Literal(lit) => {
+      if lit.0.is_ascii() {
+        Hir::literal(lit.0.clone())
+      } else {
+        Hir::fail()
+      }
+    }
+    HirKind::Class(Class::Bytes(bs)) => {
+      let mut out = ClassBytes::empty();
+      for r in bs.ranges() {
+        if r.start() < 128 {
+          out.push(ClassBytesRange::new(r.start(), r.end().min(127)));
+        }
+      }
+      Hir::class(Class::Bytes(out))
+    }
+    HirKind::Class(Class::Unicode(u)) => {
+      let mut out = ClassBytes::empty();
+      for r in u.ranges() {
+        let s = r.start() as u32;
+        if s < 128 {
+          let e = (r.end() as u32).min(127);
+          out.push(ClassBytesRange::new(s as u8, e as u8));
+        }
+      }
+      Hir::class(Class::Bytes(out))
+    }
+    HirKind::Look(look) => Hir::look(match look {
+      Look::WordUnicode => Look::WordAscii,
+      Look::WordUnicodeNegate => Look::WordAsciiNegate,
+      Look::WordStartUnicode => Look::WordStartAscii,
+      Look::WordEndUnicode => Look::WordEndAscii,
+      Look::WordStartHalfUnicode => Look::WordStartHalfAscii,
+      Look::WordEndHalfUnicode => Look::WordEndHalfAscii,
+      other => *other,
+    }),
+    HirKind::Repetition(rep) => {
+      let mut r = rep.clone();
+      r.sub = Box::new(intersect_ascii(&rep.sub));
+      Hir::repetition(r)
+    }
+    HirKind::Capture(cap) => {
+      let mut c = cap.clone();
+      c.sub = Box::new(intersect_ascii(&cap.sub));
+      Hir::capture(c)
+    }
+    HirKind::Concat(subs) => {
+      Hir::concat(subs.iter().map(intersect_ascii).collect())
+    }
+    HirKind::Alternation(subs) => {
+      Hir::alternation(subs.iter().map(intersect_ascii).collect())
+    }
+  }
 }
 
 /// Approximate English/source-code byte frequency rank (smaller = rarer).
@@ -926,7 +1266,10 @@ mod tests {
     let ms = Matcher::new("struct", true).unwrap();
     assert!(matches!(ms, Matcher::AsciiIcaseUnicode { .. }));
     let mut st = ms.create_state();
-    assert!(ms.for_buf(b"STRUCT foo").is_match(&mut st, b"STRUCT foo"));
+    // Non-ASCII comments like © still stay on the SIMD ASCII fast path.
+    let with_copy = "/* © */ STRUCT foo".as_bytes();
+    assert!(matches!(ms.for_buf(with_copy), super::BufMatcher::AsciiIcase(_)));
+    assert!(ms.for_buf(with_copy).is_match(&mut st, with_copy));
     let u = "x \u{017f}truct y".as_bytes();
     assert!(ms.for_buf(u).is_match(&mut st, u));
 
@@ -935,5 +1278,30 @@ mod tests {
     let mut st = mk.create_state();
     let uk = "\u{212a}ELVIN".as_bytes();
     assert!(mk.for_buf(uk).is_match(&mut st, uk));
+  }
+
+  #[test]
+  fn literal_prefix_matcher_handles_ascii_newlines_and_unicode_fallback() {
+    let m = Matcher::new(r"struct\s\w+", false).unwrap();
+    assert!(matches!(m, Matcher::LiteralPrefix(_)));
+    let mut st = m.create_state();
+    let hay = "struct\nfoo\nstruct bar struct na\u{00ef}ve struct\u{00a0}baz"
+      .as_bytes();
+    let mut hits = Vec::new();
+    m.find_all_in_line(&mut st, hay, |s, e| {
+      hits.push(String::from_utf8_lossy(&hay[s..e]).into_owned());
+    });
+    assert_eq!(
+      hits,
+      ["struct bar", "struct na\u{00ef}ve", "struct\u{00a0}baz"]
+    );
+
+    // Overlapping prefix literal.
+    let m2 = Matcher::new(r"aa\s\w+", false).unwrap();
+    assert!(matches!(m2, Matcher::LiteralPrefix(_)));
+    let mut st2 = m2.create_state();
+    let mut hits2 = Vec::new();
+    m2.find_all_in_line(&mut st2, b"aaa foo", |s, e| hits2.push((s, e)));
+    assert_eq!(hits2, [(1, 7)]);
   }
 }
