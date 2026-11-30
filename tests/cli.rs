@@ -98,6 +98,12 @@ fn options_and_exit_codes() {
   assert_eq!(lines(&t.run(&["-v", "-n", "^foo", "a.txt"])), ["1:Foo bar"]);
   assert_eq!(lines(&t.run(&["-v", "-c", "o", "a.txt"])), Vec::<String>::new());
   assert_eq!(t.run(&["-v", "o", "a.txt"]).status.code(), Some(1));
+  assert_eq!(
+    lines(&t.run(&["-o", "-n", "o+", "a.txt"])),
+    ["1:oo", "2:oo", "3:oo"]
+  );
+  assert_eq!(lines(&t.run(&["-o", "-c", "[a-z]", "a.txt"])), ["17"]);
+  assert_eq!(lines(&t.run(&["-o", "-v", "^foo", "a.txt"])), ["Foo bar"]);
   assert_eq!(t.run(&["zzz"]).status.code(), Some(1));
   assert_eq!(t.run(&["x", "missing.txt"]).status.code(), Some(2));
   assert_eq!(t.run(&["(unclosed"]).status.code(), Some(2));
@@ -274,6 +280,8 @@ fn big_file_ranges_match_streaming() {
     &["-c", ""],
     &["-v", "-n", "needle"],
     &["-v", "-c", "a"],
+    &["-o", "-n", "a+"],
+    &["-o", "-c", "a+"],
   ] {
     let mut multi = args.to_vec();
     multi.extend(["-j", "4", "big.txt"]);

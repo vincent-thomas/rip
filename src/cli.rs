@@ -39,6 +39,8 @@ pub(crate) struct Config {
   pub(crate) mode: Mode,
   /// Select the lines that do not match (`-v`).
   pub(crate) invert: bool,
+  /// Show each match on its own line, not the whole line (`-o`).
+  pub(crate) only_matching: bool,
   pub(crate) line_numbers: bool,
   /// Show each file's path once, above its matches (as ripgrep on a
   /// terminal).
@@ -74,6 +76,8 @@ options:
   -S, --smart-case         case insensitive unless the pattern has uppercase
   -w, --word-regexp        match only whole words
   -v, --invert-match       show the lines that do not match
+  -o, --only-matching      show only the matched parts, each on its own
+                           line
   -n, --line-number        show line numbers (default on a terminal)
   -N, --no-line-number     do not show line numbers
       --heading            show each path once, above its matches
@@ -114,6 +118,7 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
   let mut color: Option<bool> = None;
   let mut mode = Mode::Lines;
   let mut invert = false;
+  let mut only_matching = false;
   let mut with_filename: Option<bool> = None;
   let (mut hidden, mut no_ignore, mut text) = (false, false, false);
   let mut threads = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -155,6 +160,7 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
       b"--smart-case" => smart = true,
       b"--word-regexp" => word = true,
       b"--invert-match" => invert = true,
+      b"--only-matching" => only_matching = true,
       b"--line-number" => line_numbers = Some(true),
       b"--no-line-number" => line_numbers = Some(false),
       b"--heading" => heading = Some(true),
@@ -218,6 +224,7 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
             b'S' => smart = true,
             b'w' => word = true,
             b'v' => invert = true,
+            b'o' => only_matching = true,
             b'n' => line_numbers = Some(true),
             b'N' => line_numbers = Some(false),
             b'c' => mode = Mode::Count,
@@ -321,6 +328,8 @@ pub(crate) fn parse_args() -> Result<(Config, Vec<Vec<u8>>), String> {
     re,
     mode,
     invert,
+    // As ripgrep: with -v, whole lines are shown.
+    only_matching: only_matching && !invert,
     // As ripgrep: line numbers, headings and colors on a terminal.
     line_numbers: line_numbers.unwrap_or(tty),
     heading: heading.unwrap_or(tty) && with_filename && mode == Mode::Lines,
@@ -347,6 +356,7 @@ impl Config {
       re: RegexBuilder::new(pattern).multi_line(true).build().unwrap(),
       mode,
       invert: false,
+      only_matching: false,
       line_numbers: true,
       heading: false,
       color: false,

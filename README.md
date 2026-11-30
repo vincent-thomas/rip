@@ -122,6 +122,8 @@ enabled.
   globs (`--iglob`), PCRE2, and multiline search.
 - File types come from the `ignore` crate lrg is built with. A newer crate
   can know more types, or more globs for a type, than ripgrep 14.1.0.
+- `-o -c -v` counts the selected lines. ripgrep counts the matches in them,
+  which is always 0.
 - A pattern that contains a NUL byte is not rejected as ripgrep does.
 - Fast only on Linux: the speed comes from the io_uring backend. The WASI
   build works on one thread (see [WASI](#wasi)).

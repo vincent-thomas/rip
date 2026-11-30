@@ -162,6 +162,10 @@ pub(crate) fn scan(
       st.count += 1;
       match cfg.mode {
         Mode::Files => return false,
+        // As ripgrep: with -o, each match counts.
+        Mode::Count if cfg.only_matching => {
+          st.count += re.find_iter(&buf[ls..le]).count() as u64 - 1;
+        }
         Mode::Count => {}
         Mode::Lines => {
           if cfg.line_numbers {

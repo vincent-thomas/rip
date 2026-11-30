@@ -80,22 +80,25 @@ pub(crate) fn write_line(
   headed: &mut bool,
   out: &mut Vec<u8>,
 ) {
-  if cfg.heading {
-    if !*headed {
-      *headed = true;
-      // A blank line between files. `flush` drops it before the first.
-      out.push(b'\n');
-      colored(cfg, PATH_COLOR, path, out);
+  if cfg.heading && !*headed {
+    *headed = true;
+    // A blank line between files. `flush` drops it before the first.
+    out.push(b'\n');
+    colored(cfg, PATH_COLOR, path, out);
+    out.push(b'\n');
+  }
+  if cfg.only_matching {
+    // As ripgrep, an empty match gives an empty line.
+    for m in re.find_iter(line) {
+      prefix(cfg, path, line_no, out);
+      if !m.is_empty() {
+        colored(cfg, MATCH_COLOR, m.as_bytes(), out);
+      }
       out.push(b'\n');
     }
-  } else if cfg.with_filename {
-    colored(cfg, PATH_COLOR, path, out);
-    out.push(b':');
+    return;
   }
-  if cfg.line_numbers {
-    colored(cfg, LINE_NO_COLOR, itoa(line_no, &mut [0; 20]), out);
-    out.push(b':');
-  }
+  prefix(cfg, path, line_no, out);
   if cfg.color {
     let mut at = 0;
     for m in re.find_iter(line) {
@@ -111,6 +114,18 @@ pub(crate) fn write_line(
     out.extend_from_slice(line);
   }
   out.push(b'\n');
+}
+
+/// Appends the path (without headings) and the line number of a line.
+fn prefix(cfg: &Config, path: &[u8], line_no: u64, out: &mut Vec<u8>) {
+  if !cfg.heading && cfg.with_filename {
+    colored(cfg, PATH_COLOR, path, out);
+    out.push(b':');
+  }
+  if cfg.line_numbers {
+    colored(cfg, LINE_NO_COLOR, itoa(line_no, &mut [0; 20]), out);
+    out.push(b':');
+  }
 }
 
 /// Writes the per-file output (for `-c` and `-l`, and the note that ends
