@@ -386,6 +386,7 @@ dependencies = [
  "crossbeam-deque",
  "hotpath",
  "ignore",
+ "libc",
  "lio",
  "memchr",
  "mimalloc",
