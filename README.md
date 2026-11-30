@@ -57,16 +57,20 @@ data comes from storage. 4 vCPUs, Linux 6.12 source tree (86k files,
 1.6 GB), ripgrep 14.1.0.
 
 Disk speed differs a lot between copies, so each copy runs both tools, each
-on a different part of the tree. The parts and the order rotate over the
-copies, and a least-squares fit (copy + part + tool) gives the speedup.
+on different data: a different part of the tree, or a different one of two
+1.15 GB text files. The data and the order rotate over the copies, and a
+least-squares fit (copy + data + order + tool) gives the speedup.
 
 | Case | Runs | rip speedup over ripgrep | 95% range |
 | --- | --- | --- | --- |
 | Search (`-uuu -a`, no match), 12 groups of directories | 48 | 1.41x | 1.27x to 1.58x |
 | `--files`, two halves of the tree | 32 | 1.28x | 1.08x to 1.52x |
+| One 1.15 GB text file (`-c PM_RESUME`) | 16 | 3.41x | 2.58x to 4.52x |
 
 rip keeps 40 to 115 reads in flight on a cold search, against 3 to 5 for
-ripgrep.
+ripgrep. On the big file, rip reads at a median of 1.36 GB/s against
+0.40 GB/s for ripgrep, in about 1,230 read requests against 4,400, with
+about 9 in flight against 2: each thread searches its own 1 MiB ranges.
 
 Where the limits are:
 
