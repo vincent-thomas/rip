@@ -13,14 +13,17 @@ use lio::{
   BufResult, Lio,
   api::{self, FileMode, FileType, OpenFlags, ReadDirBuf, resource::Resource},
 };
-use regex::bytes::Regex;
 
 use crate::{
-  bigfile::{BigFile, MAX_RANGES, RANGE, RANGE_SLACK, RangeResult, range_base},
+  bigfile::{
+    BigFile, MAX_RANGES, RANGE, RANGE_SLACK, READ_ALIGN, RangeResult,
+    range_base,
+  },
+  matcher::MatcherState,
   output::{OUT_FLUSH, PATH_COLOR, colored, finish, flush},
   sched::{Shared, THREADS},
   search::{SearchState, search_lines},
-  walk::{DirWork, Work, children},
+  walk::{DirEntries, DirMeta, Work, children},
 };
 
 /// Size of each read buffer. Most source files fit in one read; larger
@@ -84,9 +87,10 @@ pub(crate) enum Ev {
 
 pub(crate) enum Slot {
   Dir {
-    work: DirWork,
+    meta: DirMeta,
     fd: Option<Resource>,
-    /// Names of the entries read so far, back to back.
+    /// Names of the entries read so far, back to back (used only when a
+    /// directory spans more than one `readdir` call).
     names: Vec<u8>,
     /// (start, length, type) of each entry in `names`.
     entries: Vec<(usize, usize, Option<FileType>)>,
@@ -107,7 +111,7 @@ pub(crate) enum Slot {
 impl Slot {
   pub(crate) fn path(&self) -> &[u8] {
     match self {
-      Slot::Dir { work, .. } => &work.path,
+      Slot::Dir { meta, .. } => &meta.path,
       Slot::File { path, .. } => path,
       Slot::Range(big, _) => &big.path,
     }
@@ -116,8 +120,9 @@ impl Slot {
 
 pub(crate) struct WorkerThread<'a> {
   pub(crate) shared: &'a Shared,
-  /// A clone per thread keeps the regex cache on its fast path.
-  pub(crate) re: Regex,
+  pub(crate) worker_id: usize,
+  /// Per-thread matcher scratch state (zero contention across workers).
+  pub(crate) ms: MatcherState,
   pub(crate) local: Worker<Work>,
   pub(crate) lio: Lio,
   pub(crate) evq: Rc<RefCell<Vec<Ev>>>,
@@ -135,9 +140,13 @@ pub(crate) struct WorkerThread<'a> {
   /// The last range read came from the page cache.
   pub(crate) range_cached: bool,
   pub(crate) rdbufs: Vec<ReadDirBuf>,
+  /// Scratch buffer reused when constructing child paths.
+  pub(crate) path_buf: Vec<u8>,
   /// Children of the directory being finished.
   pub(crate) children: Vec<Work>,
   pub(crate) out: Vec<u8>,
+  pub(crate) searched: bool,
+  pub(crate) matched: bool,
 }
 
 impl WorkerThread<'_> {
@@ -169,21 +178,36 @@ impl WorkerThread<'_> {
     slot
   }
 
+  #[inline]
+  pub(crate) fn mark_searched(&mut self) {
+    if !self.searched {
+      self.searched = true;
+      self.shared.searched.store(true, Ordering::Relaxed);
+    }
+  }
+
+  #[inline]
+  pub(crate) fn mark_matched(&mut self) {
+    if !self.matched {
+      self.matched = true;
+      self.shared.matched.store(true, Ordering::Relaxed);
+    }
+  }
+
   #[hotpath::measure]
   pub(crate) fn start(&mut self, work: Work) {
     let q = self.evq.clone();
     match work {
       Work::Dir(d) => {
-        let (parent, name) = (d.parent.clone(), d.name.clone());
         let id = self.alloc(Slot::Dir {
-          work: d,
+          meta: d.meta,
           fd: None,
           names: Vec::new(),
           entries: Vec::new(),
         });
         api::openat(
-          &parent,
-          name,
+          &d.parent,
+          d.name,
           OpenFlags::READ | OpenFlags::DIRECTORY,
           FileMode::empty(),
         )
@@ -193,14 +217,14 @@ impl WorkerThread<'_> {
       Work::File(f) if self.shared.cfg.list_files => {
         colored(&self.shared.cfg, PATH_COLOR, &f.path, &mut self.out);
         self.out.push(b'\n');
-        self.shared.matched.store(true, Ordering::Relaxed);
+        self.mark_matched();
         self.shared.finish_item();
         if self.out.len() >= OUT_FLUSH {
           flush(&mut self.out);
         }
       }
       Work::File(f) => {
-        self.shared.searched.store(true, Ordering::Relaxed);
+        self.mark_searched();
         let slot = Slot::File {
           path: f.path,
           fd: None,
@@ -215,15 +239,23 @@ impl WorkerThread<'_> {
           .when_done(move |r| q.borrow_mut().push(Ev::FileOpen(id, r)));
       }
       Work::Range(big, idx) => {
+        if big.stop.load(Ordering::Acquire) {
+          self.range_skip(&big);
+          self.shared.finish_item();
+          return;
+        }
         let start = idx as u64 * RANGE;
         let end = (start + RANGE).min(big.size);
         // Read from one byte before the range, to see whether a line starts
         // at its first byte.
         let base = range_base(start);
-        let cap = (end - base) as usize + RANGE_SLACK;
+        let cap = ((end - base) as usize + RANGE_SLACK)
+          .max(RANGE as usize + READ_ALIGN as usize + RANGE_SLACK);
         let mut buf = self.range_pool.pop().unwrap_or_default();
         buf.clear();
-        buf.reserve_exact(cap);
+        if buf.capacity() < cap {
+          buf.reserve_exact(cap);
+        }
         let fd = big.fd.clone();
         self.ranges += 1;
         let id = self.alloc(Slot::Range(big, idx));
@@ -266,10 +298,10 @@ impl WorkerThread<'_> {
       {
         // This thread waits on the disk, so listing may block too: hand the
         // directory to a lister thread and keep the ring running.
-        let Slot::Dir { work, .. } = self.take(id) else {
+        let Slot::Dir { meta, .. } = self.take(id) else {
           unreachable!("directory event for a non-directory slot");
         };
-        self.shared.listings.push((work, fd));
+        self.shared.listings.push((meta, fd));
         if self.shared.want_listers.swap(true, Ordering::AcqRel) {
           self.shared.lister_park.wake_one();
         } else {
@@ -292,6 +324,13 @@ impl WorkerThread<'_> {
         else {
           unreachable!("directory event for an unopened directory slot");
         };
+        if buf.result.eof && entries.is_empty() {
+          // Fast path: the whole directory fit in one `readdir` call. Read
+          // entries straight out of `buf` without copying them.
+          self.finish_dir_buf(id, &buf);
+          self.rdbufs.push(buf);
+          return;
+        }
         for e in buf.iter() {
           entries.push((names.len(), e.name.len(), e.file_type));
           names.extend_from_slice(e.name);
@@ -385,7 +424,7 @@ impl WorkerThread<'_> {
         let block_off = *off - data.len() as u64;
         if !search_lines(
           cfg,
-          &self.re,
+          &mut self.ms,
           path,
           &data[..=nl],
           block_off,
@@ -422,7 +461,7 @@ impl WorkerThread<'_> {
       let data_off = off - data.len() as u64;
       search_lines(
         cfg,
-        &self.re,
+        &mut self.ms,
         &path,
         &data,
         data_off,
@@ -433,7 +472,7 @@ impl WorkerThread<'_> {
       );
     }
     if finish(cfg, &path, explicit, &st, &mut self.out) {
-      self.shared.matched.store(true, Ordering::Relaxed);
+      self.mark_matched();
     }
     self.recycle(data);
     if self.out.len() >= OUT_FLUSH {
@@ -441,25 +480,73 @@ impl WorkerThread<'_> {
     }
   }
 
+  /// Queues the children of a directory that fit in a single `ReadDirBuf`.
+  #[hotpath::measure]
+  pub(crate) fn finish_dir_buf(&mut self, id: usize, buf: &ReadDirBuf) {
+    let Some(Slot::Dir { meta, fd: Some(fd), .. }) = &self.slots[id] else {
+      unreachable!("finished an unopened directory slot");
+    };
+    let mut listed = false;
+    children(
+      &self.shared.cfg,
+      meta,
+      fd,
+      DirEntries::Buf(buf),
+      &mut self.path_buf,
+      &mut self.children,
+      &mut self.out,
+      &mut listed,
+    );
+    if listed {
+      self.mark_matched();
+    }
+    self.enqueue_children(id);
+  }
+
   /// Queues the children of a listed directory.
   #[hotpath::measure]
   pub(crate) fn finish_dir(&mut self, id: usize) {
-    let Some(Slot::Dir { work, fd: Some(fd), names, entries }) =
+    let Some(Slot::Dir { meta, fd: Some(fd), names, entries }) =
       &self.slots[id]
     else {
       unreachable!("finished an unopened directory slot");
     };
-    children(&self.shared.cfg, work, fd, names, entries, &mut self.children);
+    let mut listed = false;
+    children(
+      &self.shared.cfg,
+      meta,
+      fd,
+      DirEntries::Collected { names, entries },
+      &mut self.path_buf,
+      &mut self.children,
+      &mut self.out,
+      &mut listed,
+    );
+    if listed {
+      self.mark_matched();
+    }
+    self.enqueue_children(id);
+  }
+
+  fn enqueue_children(&mut self, id: usize) {
     let n = self.children.len();
+    if n == 0 {
+      self.release(id);
+      return;
+    }
+    // Account for the added children before exposing them to stealers, folding
+    // the finishing directory (-1) into the same atomic update.
+    if n > 1 {
+      self.shared.pending.0.fetch_add(n - 1, Ordering::AcqRel);
+    }
     for w in self.children.drain(..) {
       self.local.push(w);
     }
-    self.shared.pending.fetch_add(n, Ordering::AcqRel);
     if n > 1 {
       // Other threads may be parked: let them steal.
-      self.shared.park.wake();
+      self.shared.park.0.wake();
     }
-    self.release(id);
+    self.take(id);
   }
 
   /// Ranges of big files to keep in flight. From the disk, several keep it
@@ -475,11 +562,11 @@ impl WorkerThread<'_> {
     let mut events = Vec::new();
     loop {
       while self.inflight < self.depth {
-        match self.shared.find_work(&self.local) {
+        match self.shared.find_work(&self.local, self.worker_id) {
           Some(w @ Work::Range(..)) if self.ranges >= self.max_ranges() => {
             // Enough large buffers in flight: leave it for another thread.
             self.local.push(w);
-            self.shared.park.wake();
+            self.shared.park.0.wake();
             break;
           }
           Some(w) => self.start(w),
@@ -492,7 +579,7 @@ impl WorkerThread<'_> {
         }
         // Nothing to do now: write what we have, then wait for work.
         flush(&mut self.out);
-        self.shared.park.park(Duration::from_micros(500));
+        self.shared.park.0.park(Duration::from_micros(500));
         continue;
       }
       // lio delivers a result the backend has at once during the submit
@@ -501,28 +588,36 @@ impl WorkerThread<'_> {
       // keep the disk busy.
       let ready = self.evq.borrow().len();
       let waiting = self.inflight - ready;
-      let t0 = Instant::now();
-      // The kernel does the I/O here.
-      let ran = hotpath::measure_block!("lio_run", {
-        if ready > 0 { self.lio.try_run() } else { self.lio.run() }
-      });
-      if let Err(e) = ran {
-        eprintln!("rip: io driver: {e}");
-        std::process::exit(2);
-      }
-      let waited = t0.elapsed();
-      std::mem::swap(&mut events, &mut *self.evq.borrow_mut());
-      // When most operations finish at once, data comes from the cache and a
-      // small depth keeps work spread across threads. When few finish after
-      // a long wait, the thread waits on the disk: more operations in flight
-      // keep it busy. (A short wait is the kernel finishing a cached open on
-      // a helper thread, not the disk.) Only what the run delivered counts.
-      let base = self.shared.cfg.depth;
-      let delivered = events.len() - ready;
-      if delivered * 2 < waiting && waited >= DISK_WAIT {
-        self.depth = (self.depth * 2).min(base * DEPTH_GROWTH);
-      } else if delivered >= waiting {
-        self.depth = (self.depth / 2).max(base);
+      if waiting > 0 {
+        let t0 = Instant::now();
+        // The kernel does the I/O here.
+        let ran = hotpath::measure_block!("lio_run", {
+          if ready > 0 { self.lio.try_run() } else { self.lio.run() }
+        });
+        if let Err(e) = ran {
+          eprintln!("rip: io driver: {e}");
+          std::process::exit(2);
+        }
+        let waited = t0.elapsed();
+        std::mem::swap(&mut events, &mut *self.evq.borrow_mut());
+        // When most operations finish at once, data comes from the cache and a
+        // small depth keeps work spread across threads. When few finish after
+        // a long wait, the thread waits on the disk: more operations in flight
+        // keep it busy. (A short wait is the kernel finishing a cached open on
+        // a helper thread, not the disk.) Only what the run delivered counts.
+        let base = self.shared.cfg.depth;
+        let delivered = events.len() - ready;
+        if delivered * 2 < waiting && waited >= DISK_WAIT {
+          self.depth = (self.depth * 2).min(base * DEPTH_GROWTH);
+        } else if delivered >= waiting {
+          self.depth = (self.depth / 2).max(base);
+        }
+      } else {
+        std::mem::swap(&mut events, &mut *self.evq.borrow_mut());
+        let base = self.shared.cfg.depth;
+        if self.depth > base {
+          self.depth = (self.depth / 2).max(base);
+        }
       }
       for ev in events.drain(..) {
         self.handle(ev);

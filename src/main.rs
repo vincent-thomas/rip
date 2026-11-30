@@ -29,6 +29,7 @@
 mod bigfile;
 mod cli;
 mod lister;
+mod matcher;
 mod output;
 mod rules;
 mod sched;
@@ -58,8 +59,8 @@ use crate::{
   lister::Lister,
   output::{HEADING, OUT_FLUSH},
   rules::parent_in_git,
-  sched::{Parker, Shared, THREADS},
-  walk::{DirWork, FileWork, Work},
+  sched::{CachePadded, Parker, Shared, THREADS},
+  walk::{DirMeta, DirWork, FileWork, Work},
   worker::{DEPTH_GROWTH, WorkerThread},
 };
 
@@ -132,9 +133,7 @@ fn main() -> ExitCode {
         injector.push(Work::Dir(DirWork {
           parent: Resource::cwd(),
           name,
-          path: display,
-          ign: None,
-          in_git,
+          meta: DirMeta { path: display, ign: None, in_git },
         }));
         pending += 1;
       }
@@ -166,8 +165,8 @@ fn main() -> ExitCode {
     want_listers: AtomicBool::new(false),
     main_park: Parker::new(),
     stealers: workers.iter().map(Worker::stealer).collect(),
-    pending: AtomicUsize::new(pending),
-    park: Parker::new(),
+    pending: CachePadded(AtomicUsize::new(pending)),
+    park: CachePadded(Parker::new()),
     matched: AtomicBool::new(false),
     searched: AtomicBool::new(false),
     errored: AtomicBool::new(early_error),
@@ -181,12 +180,13 @@ fn main() -> ExitCode {
     }
   };
 
-  let run_worker = |local: Worker<Work>| {
+  let run_worker = |worker_id: usize, local: Worker<Work>| {
     let depth = shared.cfg.depth;
     let lio = new_lio(depth * DEPTH_GROWTH * 2);
     let mut t = WorkerThread {
       shared: &shared,
-      re: shared.cfg.re.clone(),
+      worker_id,
+      ms: shared.cfg.matcher.create_state(),
       local,
       lio,
       evq: Rc::new(RefCell::new(Vec::with_capacity(depth))),
@@ -199,8 +199,11 @@ fn main() -> ExitCode {
       ranges: 0,
       range_cached: false,
       rdbufs: Vec::new(),
+      path_buf: Vec::with_capacity(256),
       children: Vec::new(),
       out: Vec::with_capacity(2 * OUT_FLUSH),
+      searched: false,
+      matched: false,
     };
     t.run();
     // The process exits next and frees everything. Tearing down the ring
@@ -210,13 +213,13 @@ fn main() -> ExitCode {
 
   if !THREADS {
     // One worker (`threads` is 1), on this thread.
-    for local in workers {
-      run_worker(local);
+    for (id, local) in workers.into_iter().enumerate() {
+      run_worker(id, local);
     }
   } else {
     std::thread::scope(|s| {
-      for local in workers {
-        s.spawn(move || run_worker(local));
+      for (id, local) in workers.into_iter().enumerate() {
+        s.spawn(move || run_worker(id, local));
       }
       // Start the listers only once a worker waits on the disk: a search of
       // cached data never needs them.
@@ -233,7 +236,10 @@ fn main() -> ExitCode {
               rdbuf: None,
               names: Vec::new(),
               entries: Vec::new(),
+              path_buf: Vec::with_capacity(256),
               work: Vec::new(),
+              out: Vec::with_capacity(2 * OUT_FLUSH),
+              matched: false,
             };
             t.run();
             std::mem::forget(t);

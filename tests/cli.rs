@@ -312,7 +312,13 @@ fn big_file_ranges_match_streaming() {
 
   for args in [
     &["-n", "needle"][..],
+    &["-N", "needle"],
     &["-c", "needle"],
+    &["-l", "needle"],
+    &["-c", "-i", "NEEDLE"],
+    &["-c", "-i", "s"],
+    &["-n", "--color=always", "needle"],
+    &["-n", "--heading", "--color=always", "needle"],
     &["-n", "^1[0-9]*5 "],
     &["-c", ""],
     &["-v", "-n", "needle"],

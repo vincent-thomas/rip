@@ -11,8 +11,6 @@ use ignore::{
   gitignore::{Gitignore, GitignoreBuilder},
 };
 
-use crate::walk::join;
-
 /// The ignore rules of one directory, linked to the rules of its parent.
 pub(crate) struct IgnNode {
   pub(crate) parent: Option<Arc<IgnNode>>,
@@ -39,42 +37,60 @@ pub(crate) fn ignore_match(
   None
 }
 
+/// Ignore-related entries spotted in a directory listing.
+#[derive(Default)]
+pub(crate) struct IgnoreFiles {
+  pub(crate) git: bool,
+  pub(crate) gitignore: bool,
+  pub(crate) ignore: bool,
+  pub(crate) rgignore: bool,
+}
+
 /// Builds the ignore rules for directory `path` from its ignore files.
 #[hotpath::measure]
 pub(crate) fn load_ignores(
   path: &[u8],
-  has: &dyn Fn(&[u8]) -> bool,
+  found: &IgnoreFiles,
   in_git: bool,
   parent: Option<Arc<IgnNode>>,
 ) -> Option<Arc<IgnNode>> {
   // Lowest precedence first: later rules win.
-  let mut files: Vec<&[u8]> = Vec::new();
-  if in_git && has(b".git") {
-    files.push(b".git/info/exclude");
+  let mut files: [&[u8]; 4] = [b""; 4];
+  let mut n = 0;
+  if in_git && found.git {
+    files[n] = b".git/info/exclude";
+    n += 1;
   }
-  if in_git && has(b".gitignore") {
-    files.push(b".gitignore");
+  if in_git && found.gitignore {
+    files[n] = b".gitignore";
+    n += 1;
   }
-  if has(b".ignore") {
-    files.push(b".ignore");
+  if found.ignore {
+    files[n] = b".ignore";
+    n += 1;
   }
-  if has(b".rgignore") {
-    files.push(b".rgignore");
+  if found.rgignore {
+    files[n] = b".rgignore";
+    n += 1;
   }
-  if files.is_empty() {
+  if n == 0 {
     return parent;
   }
   let mut b = GitignoreBuilder::new("");
-  for f in files {
-    let p = join(path, f);
-    let p = if p.is_empty() { b".".to_vec() } else { p };
+  let mut buf = Vec::with_capacity(path.len() + 20);
+  buf.extend_from_slice(path);
+  if !path.is_empty() && !path.ends_with(b"/") {
+    buf.push(b'/');
+  }
+  let prefix = buf.len();
+  for &f in &files[..n] {
+    buf.truncate(prefix);
+    buf.extend_from_slice(f);
     // A missing or unreadable ignore file adds no rules.
-    let _ = b.add(Path::new(OsStr::from_bytes(&p)));
+    let _ = b.add(Path::new(OsStr::from_bytes(&buf)));
   }
   match b.build() {
-    Ok(gi) if !gi.is_empty() => {
-      Some(Arc::new(IgnNode { parent, gi, prefix: join(path, b"").len() }))
-    }
+    Ok(gi) if !gi.is_empty() => Some(Arc::new(IgnNode { parent, gi, prefix })),
     _ => parent,
   }
 }
