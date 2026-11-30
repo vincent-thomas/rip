@@ -11,10 +11,8 @@ use crate::{
 /// that is read in more than one part.
 #[derive(Default)]
 pub(crate) struct SearchState {
-  /// Matching lines so far (with `-o -c`, matches).
+  /// Matching lines so far.
   pub(crate) count: u64,
-  /// Matching lines so far, for `-m`.
-  pub(crate) lines: u64,
   /// Lines before the current block (counted only with line numbers).
   pub(crate) line_no: u64,
   /// File offset of the first NUL byte, once the search stopped there.
@@ -141,10 +139,6 @@ pub(crate) fn scan(
   st: &mut SearchState,
   emit: &mut dyn FnMut(u64, &[u8]),
 ) -> bool {
-  let max = cfg.max_count.unwrap_or(u64::MAX);
-  if st.lines >= max {
-    return false;
-  }
   if cfg.invert {
     return scan_inverted(cfg, re, buf, st, emit);
   }
@@ -181,11 +175,6 @@ pub(crate) fn scan(
           }
           emit(st.line_no + 1, &buf[ls..le]);
         }
-      }
-      st.lines += 1;
-      if st.lines >= max {
-        // Lines after this one are not counted: the search stops here.
-        return false;
       }
     }
     pos = le + 1;
@@ -236,10 +225,6 @@ fn scan_inverted(
         Mode::Lines => emit(st.line_no + 1, &buf[at..le]),
       }
       st.line_no += 1;
-      st.lines += 1;
-      if st.lines >= cfg.max_count.unwrap_or(u64::MAX) {
-        return false;
-      }
       at = le + 1;
     }
     let Some((_, le)) = found else { return true };

@@ -255,14 +255,7 @@ impl WorkerThread<'_> {
         break;
       }
     }
-    let st = SearchState {
-      count,
-      lines: 0,
-      line_no: 0,
-      binary_at,
-      binary_hits,
-      headed,
-    };
+    let st = SearchState { count, line_no: 0, binary_at, binary_hits, headed };
     if finish(cfg, &big.path, big.explicit, &st, &mut self.out) {
       self.shared.matched.store(true, Ordering::Relaxed);
     }
