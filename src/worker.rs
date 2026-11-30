@@ -483,7 +483,9 @@ impl WorkerThread<'_> {
         }
         // Nothing to do now: write what we have, then wait for work.
         flush(&mut self.out);
+        let t = Instant::now();
         self.shared.park.park(Duration::from_micros(500));
+        crate::sched::padd(7, t.elapsed().as_micros() as u64);
         continue;
       }
       // lio delivers a result the backend has at once during the submit
