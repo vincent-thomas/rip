@@ -62,6 +62,9 @@ impl Parker {
 /// Probe: always hand opened directories to listers (temporary).
 pub(crate) static HANDOFF: std::sync::LazyLock<bool> =
   std::sync::LazyLock::new(|| std::env::var_os("LRG_HANDOFF").is_some());
+/// Probe counters (temporary).
+pub(crate) static P: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+pub(crate) fn padd(i: usize, v: u64) { P[i].fetch_add(v, Ordering::Relaxed); }
 
 pub(crate) struct Shared {
   pub(crate) cfg: Config,

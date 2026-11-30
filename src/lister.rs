@@ -57,7 +57,11 @@ impl Lister<'_> {
           continue;
         }
       };
-      match self.list(&fd) {
+      let t = std::time::Instant::now();
+      let r = self.list(&fd);
+      crate::sched::padd(3, 1);
+      crate::sched::padd(4, t.elapsed().as_micros() as u64);
+      match r {
         Ok(()) => {
           children(
             &shared.cfg,

@@ -232,9 +232,12 @@ impl WorkerThread<'_> {
 
   pub(crate) fn read_dir(&mut self, id: usize, fd: &Resource, buf: ReadDirBuf) {
     let q = self.evq.clone();
+    let t = Instant::now();
     api::readdir(fd, buf)
       .with_lio(&self.lio)
       .when_done(move |r| q.borrow_mut().push(Ev::DirRead(id, r)));
+    crate::sched::padd(0, 1);
+    crate::sched::padd(1, t.elapsed().as_micros() as u64);
   }
 
   pub(crate) fn read_file(
@@ -270,6 +273,7 @@ impl WorkerThread<'_> {
           unreachable!("directory event for a non-directory slot");
         };
         self.shared.listings.push((work, fd));
+        crate::sched::padd(2, 1);
         if self.shared.want_listers.swap(true, Ordering::AcqRel) {
           self.shared.lister_park.wake_one();
         } else {
@@ -504,6 +508,8 @@ impl WorkerThread<'_> {
         std::process::exit(2);
       }
       let waited = t0.elapsed();
+      crate::sched::padd(5, waited.as_micros() as u64);
+      crate::sched::padd(6, 1);
       std::mem::swap(&mut events, &mut *self.evq.borrow_mut());
       // When most operations finish at once, data comes from the cache and a
       // small depth keeps work spread across threads. When few finish after

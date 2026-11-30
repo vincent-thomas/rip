@@ -92,8 +92,11 @@ fn raise_open_file_limit() {
   }
 }
 
+static T0: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+
 #[hotpath::main]
 fn main() -> ExitCode {
+  let _ = *T0;
   #[cfg(unix)]
   raise_open_file_limit();
   let (cfg, roots) = match parse_args() {
@@ -251,6 +254,10 @@ fn main() -> ExitCode {
     shared.errored.store(true, Ordering::Relaxed);
   }
 
+  if std::env::var_os("LRG_PROBE").is_some() {
+    let v: Vec<u64> = sched::P.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+    eprintln!("probe: wall {} us, worker lists {} ({} us), handoffs {}, lister lists {} ({} us), ring waits {} ({} us), worker parked {} us", T0.elapsed().as_micros(), v[0], v[1], v[2], v[3], v[4], v[6], v[5], v[7]);
+  }
   // As ripgrep: 2 after any error, else 0 on a match, else 1.
   if shared.errored.load(Ordering::Relaxed) {
     ExitCode::from(2)
