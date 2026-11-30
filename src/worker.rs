@@ -496,7 +496,7 @@ impl WorkerThread<'_> {
         if ready > 0 { self.lio.try_run() } else { self.lio.run() }
       });
       if let Err(e) = ran {
-        eprintln!("lrg: io driver: {e}");
+        eprintln!("rip: io driver: {e}");
         std::process::exit(2);
       }
       let waited = t0.elapsed();

@@ -9,7 +9,7 @@ env:
 
 jobs:
   check:
-    # lrg needs Linux: its speed comes from io_uring.
+    # rip needs Linux: its speed comes from io_uring.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

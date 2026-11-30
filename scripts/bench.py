@@ -9,7 +9,7 @@ Output goes to a temporary file, not /dev/null: ripgrep notices /dev/null and
 does less work.
 
 usage: scripts/bench.py RUNS NAME=COMMAND... -- ARGS...
-example: scripts/bench.py 10 rg=rg lrg=target/release/lrg -- -c 'fn \\w+'
+example: scripts/bench.py 10 rg=rg rip=target/release/rip -- -c 'fn \\w+'
 """
 import os
 import shlex

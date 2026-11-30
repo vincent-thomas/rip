@@ -1,4 +1,4 @@
-//! End-to-end tests: run the `lrg` binary on generated directory trees.
+//! End-to-end tests: run the `rip` binary on generated directory trees.
 
 use std::{
   fs,
@@ -14,7 +14,7 @@ impl Tree {
   fn new() -> Self {
     static N: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
-      "lrg-test-{}-{}",
+      "rip-test-{}-{}",
       std::process::id(),
       N.fetch_add(1, Ordering::Relaxed)
     ));
@@ -47,7 +47,7 @@ impl Drop for Tree {
 }
 
 fn run_in(dir: &Path, args: &[&str]) -> Output {
-  Command::new(env!("CARGO_BIN_EXE_lrg"))
+  Command::new(env!("CARGO_BIN_EXE_rip"))
     .args(args)
     .current_dir(dir)
     .output()
@@ -355,7 +355,7 @@ fn a_utf8_byte_order_mark_is_dropped() {
 
 /// Each directory and file in flight holds a descriptor, and so does each
 /// directory whose entries are still queued. A low soft limit must not make
-/// the search fail: lrg raises it to the hard limit.
+/// the search fail: rip raises it to the hard limit.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_low_open_file_limit_is_raised() {
@@ -369,7 +369,7 @@ fn a_low_open_file_limit_is_raised() {
     .arg("-c")
     .arg(format!(
       "ulimit -Sn 24 && exec {} -c needle",
-      env!("CARGO_BIN_EXE_lrg")
+      env!("CARGO_BIN_EXE_rip")
     ))
     .current_dir(&t.0)
     .output()

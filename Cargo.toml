@@ -1,5 +1,5 @@
 [package]
-name = "lrg"
+name = "rip"
 version = "0.1.0"
 edition = "2024"
 description = "A recursive line searcher built on lio (io_uring)"
@@ -9,7 +9,7 @@ repository = "https://github.com/vincent-thomas/rip"
 rust-version = "1.88"
 
 [dependencies]
-# Pinned to the lio commit lrg was built and measured against.
+# Pinned to the lio commit rip was built and measured against.
 lio = { git = "https://github.com/vincent-thomas/lio", rev = "1c4f46ca358ea99785d70cee12134f9df334959e" }
 regex = "1.12"
 memchr = "2.7"
@@ -31,7 +31,7 @@ libc = "0.2"
 hotpath = ["hotpath/hotpath"]
 
 [[bin]]
-name = "lrg"
+name = "rip"
 path = "src/main.rs"
 
 [profile.release]

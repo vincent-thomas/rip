@@ -1,15 +1,15 @@
-# lrg
+# rip
 
 A recursive line searcher in the style of ripgrep, built on `lio`.
 
 ```sh
 cargo build --release
-target/release/lrg [OPTIONS] PATTERN [PATH ...]
+target/release/rip [OPTIONS] PATTERN [PATH ...]
 ```
 
-`lrg --help` lists the options. Output, exit codes, `.gitignore` /
+`rip --help` lists the options. Output, exit codes, `.gitignore` /
 `.ignore` / `.rgignore` handling, hidden files and binary files follow
-ripgrep 14. On a terminal, lrg shows headings, line numbers and colors, as
+ripgrep 14. On a terminal, rip shows headings, line numbers and colors, as
 ripgrep does.
 
 ## How it works
@@ -37,20 +37,20 @@ ripgrep does.
 source tree (97k files, 1.4 GB) and one 1.15 GB text file. Median of 6 to 12
 alternating runs (`scripts/bench.py`), lio `1c4f46c`, ripgrep 14.1.0.
 
-| Case | ripgrep | lrg | Speedup |
+| Case | ripgrep | rip | Speedup |
 | --- | --- | --- | --- |
 | Tree, cold cache | 3.1 to 3.3 s | 1.11 to 1.22 s | about 2.7x |
 | Tree, warm cache (4 patterns) | 246 to 864 ms | 240 to 722 ms | 1.02x to 1.20x |
 | One 1.15 GB file, warm | 121 to 1659 ms | 68 to 358 ms | 1.8x to 4.6x |
 | One 1.15 GB file, cold | 0.50 to 0.52 s | 0.31 to 0.34 s | about 1.6x |
 
-On a warm tree, lrg uses 13% to 26% less CPU time than ripgrep, and its
+On a warm tree, rip uses 13% to 26% less CPU time than ripgrep, and its
 wall time is from 2% to 20% shorter. Results change by a few percent
 between runs and between machine restarts.
 
 Where the limits are:
 
-- **Cold tree:** lrg reads at about 2 GB/s (1.6 to 2.3 GB/s over runs),
+- **Cold tree:** rip reads at about 2 GB/s (1.6 to 2.3 GB/s over runs),
   against 0.8 GB/s for ripgrep, and sends the disk about half as many read
   requests (64k against 137k). This VM's disk reads one large file at 2 to
   3 GB/s, but that speed changes from day to day, and the host may cache
@@ -59,19 +59,19 @@ Where the limits are:
   file data (about 28%), path lookups, and the pattern scan. io_uring removes
   syscall overhead, but that is a small part. A large gain here would need an
   index, which is a different kind of tool.
-- **Large single files:** ripgrep searches one file on one thread. lrg uses
+- **Large single files:** ripgrep searches one file on one thread. rip uses
   all cores.
 
 ## WASI
 
-lrg also builds as a WASI 0.3 component, on lio's WASI backend. With
+rip also builds as a WASI 0.3 component, on lio's WASI backend. With
 [mise](https://mise.jdx.dev), which installs the Rust version, the target and
 wasmtime from `mise.toml`:
 
 ```sh
 mise install
 mise run build-wasi
-wasmtime run -S p3 --dir .::/ target/wasm32-wasip3/release/lrg.wasm PATTERN
+wasmtime run -S p3 --dir .::/ target/wasm32-wasip3/release/rip.wasm PATTERN
 ```
 
 Without mise:
@@ -81,10 +81,10 @@ rustup toolchain install 1.100.0 --profile minimal --target wasm32-wasip3
 cargo +1.100.0 build --release --target wasm32-wasip3
 ```
 
-`--dir .::/` gives lrg the current directory. A WASI program sees only the
+`--dir .::/` gives rip the current directory. A WASI program sees only the
 directories passed with `--dir`.
 
-A WASI component has one thread. So there lrg runs one worker on the main
+A WASI component has one thread. So there rip runs one worker on the main
 thread, starts no lister threads, ignores `-j`, and does not split big files
 into ranges. It also uses the default allocator, since mimalloc is C code.
 Expect it to be much slower than on Linux, where io_uring and all cores do
@@ -94,19 +94,19 @@ the work. CI builds it and lints it, but does not run it yet.
 
 On macOS, lio has no io_uring: it runs each open and read on the worker
 thread itself. Opens made at the same time contend in the kernel, so more
-threads make a search slower. lrg uses at most 4 threads there by default
+threads make a search slower. rip uses at most 4 threads there by default
 (`-j` sets more).
 
 Linux tree, warm cache, Apple M4 Pro (14 cores), `-c PM_RESUME`:
 
-| Threads | ripgrep | lrg |
+| Threads | ripgrep | rip |
 | --- | --- | --- |
 | 3 | 0.91 s | 0.82 s |
 | 4 | 1.02 s | 0.94 s |
 | 8 | 2.11 s | 2.09 s |
 | 14 (ripgrep's default) | 3.9 s | 4.0 s |
 
-With the default threads of each tool, lrg is about 2.7 to 4 times faster
+With the default threads of each tool, rip is about 2.7 to 4 times faster
 than ripgrep here, with about a seventh of its CPU time. Nearly all of the
 time is in `openat`. The same happens with no Endpoint Security extension
 enabled.
@@ -114,13 +114,13 @@ enabled.
 ## Known differences from ripgrep
 
 - A NUL byte deep inside a large file: ripgrep stops at the border of its
-  64 KiB read buffer, lrg at the line before the NUL. The output can differ
+  64 KiB read buffer, rip at the line before the NUL. The output can differ
   by a few lines. NUL bytes in the first 64 KiB behave the same.
 - Not implemented: global gitignore files, `.gitignore` files in parent
   directories of the search root, following symlinks, context lines (`-A`,
   `-B`, `-C`), replacements, custom file types (`--type-add`), case-insensitive
   globs (`--iglob`), PCRE2, and multiline search.
-- File types come from the `ignore` crate lrg is built with. A newer crate
+- File types come from the `ignore` crate rip is built with. A newer crate
   can know more types, or more globs for a type, than ripgrep 14.1.0.
 - `-o -c -v` counts the selected lines. ripgrep counts the matches in them,
   which is always 0.
@@ -166,7 +166,7 @@ scripts/compare.sh -n 'fn \w+'
 Compare speed (the first command is the baseline):
 
 ```sh
-scripts/bench.py 10 rg=rg lrg=target/release/lrg -- -c 'fn \w+'
+scripts/bench.py 10 rg=rg rip=target/release/rip -- -c 'fn \w+'
 ```
 
 Profile with [hotpath](https://hotpath.rs). The feature times the main
@@ -177,7 +177,7 @@ compile to nothing:
 
 ```sh
 cargo build --release --features hotpath
-HOTPATH_OUTPUT_PATH=report.txt target/release/lrg PATTERN
+HOTPATH_OUTPUT_PATH=report.txt target/release/rip PATTERN
 ```
 
 CI (`.github/workflows/ci.yml`) checks formatting, clippy (warnings are

@@ -71,9 +71,9 @@ pub(crate) struct Config {
 pub(crate) const HELP: &str = "help";
 
 pub(crate) const USAGE: &str = "\
-usage: lrg [OPTIONS] PATTERN [PATH ...]
-       lrg [OPTIONS] -e PATTERN ... [PATH ...]
-       lrg [OPTIONS] --files [PATH ...]
+usage: rip [OPTIONS] PATTERN [PATH ...]
+       rip [OPTIONS] -e PATTERN ... [PATH ...]
+       rip [OPTIONS] --files [PATH ...]
 
 options:
   -e, --regexp PATTERN     a pattern to search for (repeatable)
