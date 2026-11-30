@@ -139,6 +139,9 @@ pub(crate) fn scan(
   st: &mut SearchState,
   emit: &mut dyn FnMut(u64, &[u8]),
 ) -> bool {
+  if cfg.invert {
+    return scan_inverted(cfg, re, buf, st, emit);
+  }
   let len = buf.len();
   let mut pos = 0;
   let mut counted_to = 0;
@@ -178,6 +181,55 @@ pub(crate) fn scan(
   true
 }
 
+/// `scan` for `-v`: selects the lines between the matching lines.
+fn scan_inverted(
+  cfg: &Config,
+  re: &Regex,
+  buf: &[u8],
+  st: &mut SearchState,
+  emit: &mut dyn FnMut(u64, &[u8]),
+) -> bool {
+  let len = buf.len();
+  // Start of the first line not yet handled, and where to search next.
+  let (mut at, mut pos) = (0, 0);
+  loop {
+    // The next matching line, as in `scan`.
+    let mut found = None;
+    while pos < len {
+      let Some(m) = re.find_at(buf, pos) else { break };
+      let start = m.start();
+      let ls =
+        memchr::memrchr(b'\n', &buf[pos..start]).map_or(pos, |i| pos + i + 1);
+      if ls >= len {
+        break;
+      }
+      let le = memchr::memchr(b'\n', &buf[start..]).map_or(len, |i| start + i);
+      if m.end() <= le || re.is_match(&buf[ls..le]) {
+        found = Some((ls, le));
+        break;
+      }
+      pos = le + 1;
+    }
+    // Every line before it is selected.
+    let stop = found.map_or(len, |(ls, _)| ls);
+    while at < stop {
+      let le = memchr::memchr(b'\n', &buf[at..stop]).map_or(stop, |i| at + i);
+      st.count += 1;
+      match cfg.mode {
+        Mode::Files => return false,
+        Mode::Count => {}
+        Mode::Lines => emit(st.line_no + 1, &buf[at..le]),
+      }
+      st.line_no += 1;
+      at = le + 1;
+    }
+    let Some((_, le)) = found else { return true };
+    st.line_no += 1;
+    at = le + 1;
+    pos = at;
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::{SearchState, binary_cut, scan, search_lines};
@@ -199,6 +251,19 @@ mod tests {
   fn finds_each_matching_line_once() {
     let buf = b"one\ntwo two\nthree\ntwo";
     assert_eq!(lines("two", buf), [(2, "two two".into()), (4, "two".into())]);
+  }
+
+  #[test]
+  fn inverted_selects_the_other_lines() {
+    let mut cfg = Config::for_test("x", Mode::Lines);
+    cfg.invert = true;
+    let mut found = Vec::new();
+    let mut st = SearchState::default();
+    scan(&cfg, &cfg.re, b"a\nx\n\nbx\nc", &mut st, &mut |n, l| {
+      found.push((n, String::from_utf8_lossy(l).into_owned()))
+    });
+    assert_eq!(found, [(1, "a".into()), (3, "".into()), (5, "c".into())]);
+    assert_eq!((st.count, st.line_no), (3, 5));
   }
 
   #[test]
