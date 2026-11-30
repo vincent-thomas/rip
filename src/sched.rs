@@ -66,6 +66,10 @@ pub(crate) static HANDOFF: std::sync::LazyLock<bool> =
 pub(crate) static P: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 pub(crate) fn padd(i: usize, v: u64) { P[i].fetch_add(v, Ordering::Relaxed); }
 
+/// Probe: open children in inode order (temporary).
+pub(crate) static INO: std::sync::LazyLock<bool> =
+  std::sync::LazyLock::new(|| std::env::var_os("LRG_INO").is_some());
+
 pub(crate) struct Shared {
   pub(crate) cfg: Config,
   pub(crate) injector: Injector<Work>,

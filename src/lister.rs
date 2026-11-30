@@ -38,7 +38,7 @@ pub(crate) struct Lister<'a> {
   pub(crate) lio: Lio,
   pub(crate) rdbuf: Option<ReadDirBuf>,
   pub(crate) names: Vec<u8>,
-  pub(crate) entries: Vec<(usize, usize, Option<FileType>)>,
+  pub(crate) entries: Vec<(usize, usize, Option<FileType>, u64)>,
   pub(crate) work: Vec<Work>,
 }
 
@@ -98,7 +98,7 @@ impl Lister<'_> {
       let rx = api::readdir(fd, buf).with_lio(&self.lio).send();
       let buf = wait_one(&self.lio, rx)??;
       for e in buf.iter() {
-        self.entries.push((self.names.len(), e.name.len(), e.file_type));
+        self.entries.push((self.names.len(), e.name.len(), e.file_type, e.ino.unwrap_or(0)));
         self.names.extend_from_slice(e.name);
       }
       let eof = buf.result.eof;

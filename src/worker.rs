@@ -89,7 +89,7 @@ pub(crate) enum Slot {
     /// Names of the entries read so far, back to back.
     names: Vec<u8>,
     /// (start, length, type) of each entry in `names`.
-    entries: Vec<(usize, usize, Option<FileType>)>,
+    entries: Vec<(usize, usize, Option<FileType>, u64)>,
   },
   File {
     path: Vec<u8>,
@@ -297,7 +297,7 @@ impl WorkerThread<'_> {
           unreachable!("directory event for an unopened directory slot");
         };
         for e in buf.iter() {
-          entries.push((names.len(), e.name.len(), e.file_type));
+          entries.push((names.len(), e.name.len(), e.file_type, e.ino.unwrap_or(0)));
           names.extend_from_slice(e.name);
         }
         if buf.result.eof {

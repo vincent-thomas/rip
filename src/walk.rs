@@ -61,11 +61,11 @@ pub(crate) fn children(
   d: &DirWork,
   fd: &Resource,
   names: &[u8],
-  entries: &[(usize, usize, Option<FileType>)],
+  entries: &[(usize, usize, Option<FileType>, u64)],
   out: &mut Vec<Work>,
 ) {
   let name = |i: usize| -> &[u8] {
-    let (s, l, _) = entries[i];
+    let (s, l, _, _) = entries[i];
     &names[s..s + l]
   };
   let has = |n: &[u8]| (0..entries.len()).any(|i| name(i) == n);
@@ -76,7 +76,12 @@ pub(crate) fn children(
     load_ignores(&d.path, &has, in_git, d.ign.clone())
   };
 
-  for (i, entry) in entries.iter().enumerate() {
+  let mut order: Vec<usize> = (0..entries.len()).collect();
+  if *crate::sched::INO {
+    order.sort_unstable_by_key(|&i| entries[i].3);
+  }
+  for i in order {
+    let entry = &entries[i];
     let n = name(i);
     let child = join(&d.path, n);
     let ft = match entry.2 {
