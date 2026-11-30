@@ -260,7 +260,9 @@ impl WorkerThread<'_> {
   pub(crate) fn handle(&mut self, ev: Ev) {
     match ev {
       Ev::DirOpen(id, Ok(fd))
-        if THREADS && self.depth > self.shared.cfg.depth =>
+        if THREADS
+          && (self.depth > self.shared.cfg.depth
+            || *crate::sched::HANDOFF) =>
       {
         // This thread waits on the disk, so listing may block too: hand the
         // directory to a lister thread and keep the ring running.

@@ -59,6 +59,10 @@ impl Parker {
   }
 }
 
+/// Probe: always hand opened directories to listers (temporary).
+pub(crate) static HANDOFF: std::sync::LazyLock<bool> =
+  std::sync::LazyLock::new(|| std::env::var_os("LRG_HANDOFF").is_some());
+
 pub(crate) struct Shared {
   pub(crate) cfg: Config,
   pub(crate) injector: Injector<Work>,
