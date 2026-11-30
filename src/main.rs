@@ -69,8 +69,33 @@ use crate::{
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// Raises the soft limit on open files to the hard limit. Each directory
+/// and file in flight holds a descriptor, and so does each directory whose
+/// entries are still queued. On a cold disk, a big tree can hold more than
+/// the usual soft limit of 1024 at once.
+#[cfg(unix)]
+fn raise_open_file_limit() {
+  let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+  // SAFETY: `lim` is a valid `rlimit` for both calls.
+  unsafe {
+    if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0
+      || lim.rlim_cur >= lim.rlim_max
+    {
+      return;
+    }
+    lim.rlim_cur = lim.rlim_max;
+    if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
+      // macOS refuses a soft limit above OPEN_MAX (10240).
+      lim.rlim_cur = lim.rlim_max.min(10240);
+      libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+    }
+  }
+}
+
 #[hotpath::main]
 fn main() -> ExitCode {
+  #[cfg(unix)]
+  raise_open_file_limit();
   let (cfg, roots) = match parse_args() {
     Ok(v) => v,
     Err(msg) => {

@@ -353,6 +353,31 @@ fn a_utf8_byte_order_mark_is_dropped() {
   }
 }
 
+/// Each directory and file in flight holds a descriptor, and so does each
+/// directory whose entries are still queued. A low soft limit must not make
+/// the search fail: lrg raises it to the hard limit.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_low_open_file_limit_is_raised() {
+  let t = Tree::new();
+  for d in 0..300 {
+    for f in 0..3 {
+      t.file(&format!("d{d}/s/f{f}.txt"), "needle\n");
+    }
+  }
+  let out = Command::new("sh")
+    .arg("-c")
+    .arg(format!(
+      "ulimit -Sn 24 && exec {} -c needle",
+      env!("CARGO_BIN_EXE_lrg")
+    ))
+    .current_dir(&t.0)
+    .output()
+    .unwrap();
+  assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+  assert_eq!(lines(&out).len(), 900);
+}
+
 #[test]
 fn long_lines_and_files_larger_than_one_read() {
   let t = Tree::new();
