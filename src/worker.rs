@@ -16,7 +16,7 @@ use lio::{
 use regex::bytes::Regex;
 
 use crate::{
-  bigfile::{BigFile, MAX_RANGES, RANGE, RANGE_SLACK, RangeResult},
+  bigfile::{BigFile, MAX_RANGES, RANGE, RANGE_SLACK, RangeResult, range_base},
   output::{OUT_FLUSH, PATH_COLOR, colored, finish, flush},
   sched::{Shared, THREADS},
   search::{SearchState, search_lines},
@@ -219,7 +219,7 @@ impl WorkerThread<'_> {
         let end = (start + RANGE).min(big.size);
         // Read from one byte before the range, to see whether a line starts
         // at its first byte.
-        let base = start.saturating_sub(1);
+        let base = range_base(start);
         let cap = (end - base) as usize + RANGE_SLACK;
         let mut buf = self.range_pool.pop().unwrap_or_default();
         buf.clear();

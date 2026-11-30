@@ -61,6 +61,18 @@ pub(crate) struct RangeResult {
   pub(crate) binary_hits: u64,
 }
 
+/// Range reads start at a multiple of this. The kernel copies from the page
+/// cache much faster when the file offset and the buffer (page-aligned) are
+/// at the same offset within a cache line: on an AMD EPYC 7443 VM, 5x
+/// faster.
+pub(crate) const READ_ALIGN: u64 = 64;
+
+/// The file offset a range read starts at: at or before `start - 1`, so the
+/// byte before the range tells whether a line starts at `start`.
+pub(crate) fn range_base(start: u64) -> u64 {
+  start.saturating_sub(1) / READ_ALIGN * READ_ALIGN
+}
+
 /// Whether `data`, read from file offset `base`, holds all the lines of the
 /// range that ends at `end`: it reaches `end`, and the line that holds byte
 /// `end - 1` has ended. (Also complete at the end of the file.)
@@ -72,9 +84,9 @@ pub(crate) fn range_complete(data: &[u8], base: u64, end: u64) -> bool {
 /// The part of `data` (read from file offset `base`) that holds the lines
 /// of the range `start..end` of a file of `size` bytes. A range owns the
 /// lines that start inside it: from the first line start at or after
-/// `start`, to the end of the line that holds byte `end - 1`. `base` is
-/// `start - 1` (or 0 for the first range), so `data[0]` tells whether a line
-/// starts at `start`.
+/// `start`, to the end of the line that holds byte `end - 1`. `base` is at
+/// or before `start - 1` (0 for the first range), so `data` holds the byte
+/// that tells whether a line starts at `start`.
 pub(crate) fn owned_lines(
   data: &[u8],
   start: u64,
@@ -87,7 +99,9 @@ pub(crate) fn owned_lines(
   let from = if start == 0 {
     0
   } else {
-    memchr::memchr(b'\n', data).map_or(data.len(), |j| j + 1)
+    // Index of byte `start - 1`.
+    let s = (start - 1 - base) as usize;
+    memchr::memchr(b'\n', &data[s..]).map_or(data.len(), |j| s + j + 1)
   };
   let to = if end >= size {
     data.len()
@@ -159,7 +173,7 @@ impl WorkerThread<'_> {
     let (big, idx) = (big.clone(), *idx);
     let start = idx as u64 * RANGE;
     let end = (start + RANGE).min(big.size);
-    let base = start.saturating_sub(1);
+    let base = range_base(start);
     let eof = n == 0 || base + data.len() as u64 >= big.size;
     if !eof && !range_complete(&data, base, end) {
       let mut data = data;
@@ -177,7 +191,7 @@ impl WorkerThread<'_> {
     let lines = owned_lines(&data, start, end, base, big.size);
     let mut from = lines.start;
     let mut region = &data[lines];
-    if base == 0 {
+    if start == 0 {
       let rest = strip_bom(region, 0);
       from += region.len() - rest.len();
       region = rest;
@@ -282,15 +296,30 @@ impl WorkerThread<'_> {
 
 #[cfg(test)]
 mod tests {
-  use super::{owned_lines, range_complete};
+  use super::{owned_lines, range_base, range_complete};
 
-  /// The lines a range owns in `file`: reads it as a worker does (from one
-  /// byte before `start`) and returns the owned text.
+  /// The lines a range owns in `file`: reads it as a worker does (from
+  /// `range_base(start)`) and returns the owned text. Reading from one byte
+  /// before `start` must give the same lines.
   fn owned(file: &[u8], start: u64, end: u64) -> &[u8] {
-    let base = start.saturating_sub(1);
+    let size = file.len() as u64;
+    let base = range_base(start);
     let data = &file[base as usize..];
-    let r = owned_lines(data, start, end, base, file.len() as u64);
+    let r = owned_lines(data, start, end, base, size);
+    let near = start.saturating_sub(1);
+    let near_data = &file[near as usize..];
+    let n = owned_lines(near_data, start, end, near, size);
+    assert_eq!(&data[r.clone()], &near_data[n], "range {start}..{end}");
     &data[r]
+  }
+
+  #[test]
+  fn range_reads_start_aligned_before_the_range() {
+    assert_eq!(range_base(0), 0);
+    assert_eq!(range_base(1), 0);
+    assert_eq!(range_base(64), 0);
+    assert_eq!(range_base(65), 64);
+    assert_eq!(range_base(1 << 20), (1 << 20) - 64);
   }
 
   #[test]
